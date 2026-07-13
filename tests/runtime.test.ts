@@ -1,0 +1,183 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { eventFromHook, appendHookEvent } from "../src/runtime/events.js"
+import { assertRequestId, atomicWriteJson, readJson, workerPaths } from "../src/runtime/paths.js"
+import { readRecentEvents } from "../src/runtime/state.js"
+import { mergeClaudeStatus } from "../src/runtime/status.js"
+import { assertResumeCompatible, isSupportedClaudeVersion } from "../src/manager.js"
+import { withWorkerLock } from "../src/runtime/lock.js"
+import { PROTOCOL_VERSION, type WorkerState } from "../src/types.js"
+
+const cleanup: string[] = []
+afterEach(async () => {
+  await Promise.all(cleanup.splice(0).map((path) => rm(path, { recursive: true, force: true })))
+})
+
+describe("private runtime state", () => {
+  test("enforces the Claude version needed for prompt-correlated hooks", () => {
+    expect(isSupportedClaudeVersion("2.1.195 (Claude Code)")).toBe(false)
+    expect(isSupportedClaudeVersion("2.1.196 (Claude Code)")).toBe(true)
+    expect(isSupportedClaudeVersion("2.2.0 (Claude Code)")).toBe(true)
+  })
+  test("writes and replaces JSON atomically", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-test-"))
+    cleanup.push(home)
+    const path = join(home, "nested", "value.json")
+    await atomicWriteJson(path, { value: 1 })
+    await atomicWriteJson(path, { value: 2 })
+    expect(await readJson<{ value: number }>(path)).toEqual({ value: 2 })
+    expect((await readFile(path, "utf8")).endsWith("\n")).toBe(true)
+  })
+
+  test("rejects request ids that could escape the private request directory", () => {
+    expect(() => assertRequestId("../../outside")).toThrow()
+    expect(assertRequestId("req_01-safe.value")).toBe("req_01-safe.value")
+  })
+
+  test("redacts secrets and bounds tool input previews", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-test-"))
+    cleanup.push(home)
+    const event = eventFromHook(
+      {
+        hook_event_name: "PreToolUse",
+        tool_name: "Bash",
+        tool_input: {
+          command: "echo ok",
+          api_key: "do-not-store",
+          nested: { Authorization: "Bearer private" },
+          long: "x".repeat(2_000),
+        },
+      },
+      { includeToolInput: true },
+    )
+    await appendHookEvent("worker", event, home)
+    const [stored] = await readRecentEvents("worker", home)
+    expect(stored?.tool_input_preview).toMatchObject({
+      command: "echo ok",
+      api_key: "[redacted]",
+      nested: { Authorization: "[redacted]" },
+    })
+    expect(JSON.stringify(stored).includes("do-not-store")).toBe(false)
+    expect(workerPaths("worker", home).events.startsWith(home)).toBe(true)
+    expect(
+      eventFromHook({
+        hook_event_name: "PreToolUse",
+        tool_name: "Bash",
+        tool_input: { command: "echo secret" },
+      }).tool_input_preview,
+    ).toBeUndefined()
+  })
+
+  test("preserves the last official rate limit sample across a resumed idle session", () => {
+    const first = mergeClaudeStatus(undefined, {
+      session_id: "session-a",
+      model: { id: "claude" },
+      rate_limits: {
+        five_hour: { used_percentage: 101, resets_at: 2_000_000_000 },
+        seven_day: { used_percentage: 42, resets_at: 2_100_000_000 },
+      },
+    }, "2026-01-01T00:00:00.000Z")
+    const resumed = mergeClaudeStatus(first, { session_id: "session-a", model: { id: "claude" } }, "2026-01-01T00:05:00.000Z")
+    expect(resumed.rate_limits).toEqual(first.rate_limits)
+    expect(resumed.rate_limits_captured_at).toBe("2026-01-01T00:00:00.000Z")
+    expect(resumed.captured_at).toBe("2026-01-01T00:05:00.000Z")
+    const fresh = mergeClaudeStatus(first, { session_id: "session-b" }, "2026-01-01T00:05:00.000Z")
+    expect(fresh.rate_limits).toBeUndefined()
+  })
+
+  test("serializes worker mutations across concurrent callers", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-lock-test-"))
+    cleanup.push(home)
+    const order: string[] = []
+    const first = withWorkerLock(
+      "locked",
+      async () => {
+        order.push("first:start")
+        await Bun.sleep(75)
+        order.push("first:end")
+      },
+      { home },
+    )
+    await Bun.sleep(10)
+    const second = withWorkerLock(
+      "locked",
+      async () => {
+        order.push("second:start")
+        order.push("second:end")
+      },
+      { home },
+    )
+    await Promise.all([first, second])
+    expect(order).toEqual(["first:start", "first:end", "second:start", "second:end"])
+  })
+
+  test("releases the cross-process worker lock when its owner is killed", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-process-lock-test-"))
+    cleanup.push(home)
+    const child = Bun.spawn(
+      [Bun.which("bun") ?? "bun", join(import.meta.dir, "fixtures", "hold-worker-lock.ts"), home],
+      { stdout: "pipe", stderr: "pipe" },
+    )
+    const reader = child.stdout.getReader()
+    const firstChunk = await reader.read()
+    expect(new TextDecoder().decode(firstChunk.value)).toContain("locked")
+
+    let entered = false
+    const waiting = withWorkerLock(
+      "cross-process",
+      async () => {
+        entered = true
+      },
+      { home, timeoutMs: 3_000 },
+    )
+    await Bun.sleep(100)
+    expect(entered).toBe(false)
+    child.kill("SIGKILL")
+    await child.exited
+    await waiting
+    expect(entered).toBe(true)
+    reader.releaseLock()
+  })
+
+  test("refuses to resume a worker in a different cwd or worktree mode", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "openclaude-resume-a-"))
+    const other = await mkdtemp(join(tmpdir(), "openclaude-resume-b-"))
+    cleanup.push(cwd, other)
+    const now = new Date().toISOString()
+    const previous: WorkerState = {
+      protocol_version: PROTOCOL_VERSION,
+      generation: crypto.randomUUID(),
+      id: "resume-test",
+      phase: "offline",
+      session_id: crypto.randomUUID(),
+      tmux_session: "resume-test",
+      cwd,
+      original_cwd: cwd,
+      worktree: { mode: "current" },
+      created_at: now,
+      updated_at: now,
+      pending_permissions: [],
+    }
+    await expect(assertResumeCompatible(previous, { id: previous.id, cwd })).resolves.toBeUndefined()
+    await expect(
+      assertResumeCompatible(previous, { id: previous.id, cwd: other }),
+    ).rejects.toThrow("different launch context")
+    await expect(
+      assertResumeCompatible(previous, {
+        id: previous.id,
+        cwd,
+        worktreeMode: "claude",
+      }),
+    ).rejects.toThrow("worktree mode")
+    await expect(
+      assertResumeCompatible(previous, {
+        id: previous.id,
+        cwd: other,
+        worktreeMode: "claude",
+        resume: false,
+      }),
+    ).resolves.toBeUndefined()
+  })
+})

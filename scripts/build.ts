@@ -1,0 +1,44 @@
+import { chmod, mkdir, rm } from "node:fs/promises"
+import { join } from "node:path"
+
+const root = join(import.meta.dir, "..")
+const outdir = join(root, "dist")
+
+await rm(outdir, { recursive: true, force: true })
+await mkdir(outdir, { recursive: true })
+
+const result = await Bun.build({
+  entrypoints: [
+    join(root, "src/index.ts"),
+    join(root, "src/cli.ts"),
+    join(root, "src/channel.ts"),
+    join(root, "src/hook.ts"),
+    join(root, "src/statusline.ts"),
+    join(root, "src/opencode/server.ts"),
+    join(root, "src/opencode/tui.tsx"),
+  ],
+  outdir,
+  root: join(root, "src"),
+  target: "bun",
+  format: "esm",
+  splitting: true,
+  sourcemap: "external",
+  minify: false,
+  external: [
+    "@opencode-ai/plugin",
+    "@opencode-ai/plugin/tui",
+    "@opentui/core",
+    "@opentui/keymap",
+    "@opentui/solid",
+    "solid-js",
+  ],
+})
+
+if (!result.success) {
+  for (const log of result.logs) console.error(log)
+  process.exit(1)
+}
+
+for (const name of ["cli.js", "channel.js", "hook.js", "statusline.js"]) {
+  await chmod(join(outdir, name), 0o755)
+}

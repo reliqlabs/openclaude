@@ -3,11 +3,13 @@ import { join } from "node:path"
 import type {
   ClaudeStatus,
   HookEvent,
+  PickerCursor,
   RequestRecord,
   WorkerSnapshot,
   WorkerState,
 } from "../types.js"
 import { assertRequestId, atomicWriteJson, readJson, runtimeRoot, workerPaths } from "./paths.js"
+import { withWorkerLock } from "./lock.js"
 
 export async function readWorkerState(id: string, home?: string): Promise<WorkerState | undefined> {
   return readJson<WorkerState>(workerPaths(id, home).state)
@@ -16,6 +18,46 @@ export async function readWorkerState(id: string, home?: string): Promise<Worker
 export async function writeWorkerState(state: WorkerState, home?: string): Promise<void> {
   state.updated_at = new Date().toISOString()
   await atomicWriteJson(workerPaths(state.id, home).state, state)
+}
+
+export async function writePickerCursor(
+  id: string,
+  generation: string,
+  cursor: PickerCursor,
+  expected: PickerCursor | null,
+  home?: string,
+): Promise<boolean> {
+  return withWorkerLock(
+    id,
+    async () => {
+      const state = await readWorkerState(id, home)
+      if (
+        !state ||
+        state.generation !== generation ||
+        state.owner?.kind !== "opencode_picker"
+      ) {
+        return false
+      }
+      const current = state.picker_cursor ?? null
+      const same = (left: PickerCursor | null, right: PickerCursor | null) =>
+        left === right ||
+        Boolean(
+          left &&
+            right &&
+            left.transcript_hash === right.transcript_hash &&
+            left.last_request_id === right.last_request_id &&
+            Boolean(left.reset_required) === Boolean(right.reset_required),
+        )
+      // Duplicate observers may commit the same result, but an older turn must
+      // never overwrite a cursor already advanced (or reset) by another turn.
+      if (same(current, cursor)) return true
+      if (!same(current, expected)) return false
+      state.picker_cursor = cursor
+      await writeWorkerState(state, home)
+      return true
+    },
+    home ? { home } : {},
+  )
 }
 
 export async function readStatus(id: string, home?: string): Promise<ClaudeStatus | undefined> {

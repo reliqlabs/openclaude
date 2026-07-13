@@ -50,19 +50,51 @@ function matchingPathScore(
 export function selectWorkerForDirectory(
   workers: WorkerSnapshot[],
   directory: string,
+  sessionId?: string,
 ): WorkerSnapshot | undefined {
   const ranked = workers
     .flatMap((worker) => {
       const score = matchingPathScore(worker, directory)
-      return score ? [{ worker, ...score }] : []
+      if (!score) return []
+      const pickerOwner = worker.owner?.kind === "opencode_picker" ? worker.owner : undefined
+      if (pickerOwner && sessionId && pickerOwner.session_id !== sessionId) return []
+      const ownership =
+        pickerOwner
+          ? sessionId && pickerOwner.session_id === sessionId
+            ? 2
+            : 0
+          : 1
+      const lane =
+        pickerOwner && ["title", "summary", "compaction"].includes(pickerOwner.agent) ? 0 : 1
+      const activity =
+        worker.phase === "busy" || worker.phase === "waiting_permission"
+          ? 2
+          : worker.online
+            ? 1
+            : 0
+      const updated = Date.parse(worker.updated_at)
+      return [
+        {
+          worker,
+          ...score,
+          ownership,
+          lane,
+          activity,
+          updated: Number.isFinite(updated) ? updated : 0,
+        },
+      ]
     })
     .sort(
       (left, right) =>
+        right.ownership - left.ownership ||
+        right.lane - left.lane ||
         Number(right.exact) - Number(left.exact) ||
         Number(right.preferred) - Number(left.preferred) ||
         right.specificity - left.specificity ||
+        right.activity - left.activity ||
+        right.updated - left.updated ||
         left.worker.id.localeCompare(right.worker.id),
     )
 
-  return ranked[0]?.worker ?? (workers.length === 1 ? workers[0] : undefined)
+  return ranked[0]?.worker
 }

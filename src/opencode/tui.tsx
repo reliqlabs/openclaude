@@ -24,13 +24,14 @@ const tui: TuiPlugin = async (api, rawOptions) => {
   const timer = setInterval(() => void refresh(), 2_000)
   api.lifecycle.onDispose(() => clearInterval(timer))
 
-  const currentWorker = () => selectWorkerForDirectory(workers(), api.state.path.directory)
+  const currentWorker = (sessionId?: string) =>
+    selectWorkerForDirectory(workers(), api.state.path.directory, sessionId)
 
   api.slots.register({
     order: 50,
     slots: {
-      session_prompt_right(ctx) {
-        const worker = currentWorker()
+      session_prompt_right(ctx, props) {
+        const worker = currentWorker(props.session_id)
         if (!worker) return <text fg={ctx.theme.current.textMuted}>Claude ○</text>
         const five = worker.status?.rate_limits?.five_hour?.used_percentage
         const week = worker.status?.rate_limits?.seven_day?.used_percentage
@@ -48,8 +49,8 @@ const tui: TuiPlugin = async (api, rawOptions) => {
           </text>
         )
       },
-      sidebar_content(ctx) {
-        const worker = currentWorker()
+      sidebar_content(ctx, props) {
+        const worker = currentWorker(props.session_id)
         if (!worker) return null
         const status = worker.status
         const five = status?.rate_limits?.five_hour

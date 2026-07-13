@@ -59,6 +59,21 @@ export interface PermissionRequest {
   created_at: string
 }
 
+export interface PickerWorkerOwner {
+  kind: "opencode_picker"
+  provider_id: string
+  session_id: string
+  agent: string
+  model: string
+}
+
+export interface PickerCursor {
+  transcript_hash: string
+  last_request_id?: string
+  reset_required?: boolean
+  updated_at: string
+}
+
 export interface WorkerState {
   protocol_version: typeof PROTOCOL_VERSION
   generation: string
@@ -83,6 +98,12 @@ export interface WorkerState {
   active_request_id?: string
   last_completed_prompt_id?: string
   pending_permissions: PermissionRequest[]
+  owner?: PickerWorkerOwner
+  picker_cursor?: PickerCursor
+  launch?: {
+    model?: string
+    permission_mode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypass"
+  }
   error?: string
 }
 
@@ -140,5 +161,6 @@ export interface StartWorkerOptions {
   resume?: boolean
   replace?: boolean
   acceptDevelopmentChannelRisk?: boolean
+  owner?: PickerWorkerOwner
   home?: string
 }

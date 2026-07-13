@@ -300,6 +300,25 @@ export async function assertResumeCompatible(
       mismatches.push(`external worktree ${previousPath} -> ${requestedPath}`)
     }
   }
+  if (previous.launch) {
+    if (previous.launch.model !== options.model) {
+      mismatches.push(`model ${previous.launch.model ?? "default"} -> ${options.model ?? "default"}`)
+    }
+    if (previous.launch.permission_mode !== options.permissionMode) {
+      mismatches.push(
+        `permission mode ${previous.launch.permission_mode ?? "default"} -> ${options.permissionMode ?? "default"}`,
+      )
+    }
+  }
+  if (previous.owner || options.owner) {
+    const sameOwner =
+      previous.owner?.kind === options.owner?.kind &&
+      previous.owner?.provider_id === options.owner?.provider_id &&
+      previous.owner?.session_id === options.owner?.session_id &&
+      previous.owner?.agent === options.owner?.agent &&
+      previous.owner?.model === options.owner?.model
+    if (!sameOwner) mismatches.push("worker ownership changed")
+  }
   if (mismatches.length) {
     throw new Error(
       `Worker ${options.id} cannot resume in a different launch context (${mismatches.join(
@@ -388,6 +407,14 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
           ? { last_completed_prompt_id: previous.last_completed_prompt_id }
           : {}),
         pending_permissions: [],
+        ...(options.owner ? { owner: options.owner } : {}),
+        ...(options.resume !== false && previous?.picker_cursor
+          ? { picker_cursor: previous.picker_cursor }
+          : {}),
+        launch: {
+          ...(options.model ? { model: options.model } : {}),
+          ...(options.permissionMode ? { permission_mode: options.permissionMode } : {}),
+        },
       }
       await writeWorkerState(state, options.home)
 
@@ -495,12 +522,17 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
   return snapshot
 }
 
-export async function stopWorker(id: string, home?: string): Promise<WorkerSnapshot | undefined> {
+export async function stopWorker(
+  id: string,
+  home?: string,
+  expectedGeneration?: string,
+): Promise<WorkerSnapshot | undefined> {
   const found = await withWorkerLock(
     id,
     async () => {
       const state = await readWorkerState(id, home)
       if (!state) return false
+      if (expectedGeneration && state.generation !== expectedGeneration) return false
       // Fence the Channel before killing it so late writes cannot mutate this worker.
       state.generation = crypto.randomUUID()
       state.phase = "offline"

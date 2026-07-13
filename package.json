@@ -1,7 +1,7 @@
 {
   "name": "openclaude",
-  "version": "0.1.0",
-  "description": "Run persistent Claude Code channel workers from OpenCode",
+  "version": "0.2.0",
+  "description": "Run Claude Code as selectable OpenCode models or persistent channel workers",
   "type": "module",
   "license": "MIT",
   "bin": {

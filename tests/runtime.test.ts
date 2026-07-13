@@ -6,7 +6,7 @@ import { eventFromHook, appendHookEvent } from "../src/runtime/events.js"
 import { assertRequestId, atomicWriteJson, readJson, workerPaths } from "../src/runtime/paths.js"
 import { readRecentEvents } from "../src/runtime/state.js"
 import { mergeClaudeStatus } from "../src/runtime/status.js"
-import { assertResumeCompatible, isSupportedClaudeVersion } from "../src/manager.js"
+import { assertResumeCompatible, isSupportedClaudeVersion, stopWorker } from "../src/manager.js"
 import { withWorkerLock } from "../src/runtime/lock.js"
 import { PROTOCOL_VERSION, type WorkerState } from "../src/types.js"
 
@@ -141,6 +141,32 @@ describe("private runtime state", () => {
     reader.releaseLock()
   })
 
+  test("does not stop a worker that has advanced to a newer generation", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-stop-fence-"))
+    cleanup.push(home)
+    const now = new Date().toISOString()
+    const state: WorkerState = {
+      protocol_version: PROTOCOL_VERSION,
+      generation: "new-generation",
+      id: "fenced-stop",
+      phase: "idle",
+      session_id: crypto.randomUUID(),
+      tmux_session: "tmux-session-that-does-not-exist",
+      cwd: home,
+      original_cwd: home,
+      worktree: { mode: "current" },
+      created_at: now,
+      updated_at: now,
+      pending_permissions: [],
+    }
+    await atomicWriteJson(workerPaths(state.id, home).state, state)
+
+    expect(await stopWorker(state.id, home, "old-generation")).toBeUndefined()
+    expect(
+      await readJson<WorkerState>(workerPaths(state.id, home).state),
+    ).toMatchObject({ generation: "new-generation", phase: "idle" })
+  })
+
   test("refuses to resume a worker in a different cwd or worktree mode", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "openclaude-resume-a-"))
     const other = await mkdtemp(join(tmpdir(), "openclaude-resume-b-"))
@@ -179,5 +205,69 @@ describe("private runtime state", () => {
         resume: false,
       }),
     ).resolves.toBeUndefined()
+  })
+
+  test("refuses to reuse picker workers with a different model, permission mode, or owner", async () => {
+    const cwd = await mkdtemp(join(tmpdir(), "openclaude-picker-resume-"))
+    cleanup.push(cwd)
+    const now = new Date().toISOString()
+    const owner = {
+      kind: "opencode_picker" as const,
+      provider_id: "openclaude",
+      session_id: "session-a",
+      agent: "build",
+      model: "sonnet",
+    }
+    const previous: WorkerState = {
+      protocol_version: PROTOCOL_VERSION,
+      generation: crypto.randomUUID(),
+      id: "picker-worker",
+      phase: "offline",
+      session_id: crypto.randomUUID(),
+      tmux_session: "picker-worker",
+      cwd,
+      original_cwd: cwd,
+      worktree: { mode: "current" },
+      created_at: now,
+      updated_at: now,
+      pending_permissions: [],
+      owner,
+      launch: { model: "sonnet", permission_mode: "bypass" },
+    }
+    await expect(
+      assertResumeCompatible(previous, {
+        id: previous.id,
+        cwd,
+        model: "sonnet",
+        permissionMode: "bypass",
+        owner,
+      }),
+    ).resolves.toBeUndefined()
+    await expect(
+      assertResumeCompatible(previous, {
+        id: previous.id,
+        cwd,
+        model: "opus",
+        permissionMode: "bypass",
+        owner,
+      }),
+    ).rejects.toThrow("model sonnet -> opus")
+    await expect(
+      assertResumeCompatible(previous, {
+        id: previous.id,
+        cwd,
+        model: "sonnet",
+        permissionMode: "manual",
+        owner,
+      }),
+    ).rejects.toThrow("permission mode bypass -> manual")
+    await expect(
+      assertResumeCompatible(previous, {
+        id: previous.id,
+        cwd,
+        model: "sonnet",
+        permissionMode: "bypass",
+      }),
+    ).rejects.toThrow("worker ownership changed")
   })
 })

@@ -16,6 +16,11 @@ import {
 } from "../client.js"
 import { attachCommand, startWorker, stopWorker } from "../manager.js"
 import type { RequestRecord, WorkerSnapshot, WorktreeMode } from "../types.js"
+import {
+  createPickerBroker,
+  pickerProviderConfig,
+  type PickerBroker,
+} from "./provider.js"
 
 const z = tool.schema
 
@@ -27,6 +32,8 @@ interface OpenClaudeOptions {
   worktreeMode: WorktreeMode
   waitSeconds: number
   acceptDevelopmentChannelRisk: boolean
+  picker: boolean
+  pickerWaitSeconds: number
 }
 
 function optionsFrom(raw?: PluginOptions): OpenClaudeOptions {
@@ -45,6 +52,13 @@ function optionsFrom(raw?: PluginOptions): OpenClaudeOptions {
     waitSeconds:
       typeof raw?.waitSeconds === "number" && raw.waitSeconds >= 0 ? raw.waitSeconds : 120,
     acceptDevelopmentChannelRisk: raw?.acceptDevelopmentChannelRisk === true,
+    picker: raw?.picker === true,
+    pickerWaitSeconds:
+      typeof raw?.pickerWaitSeconds === "number" &&
+      raw.pickerWaitSeconds > 0 &&
+      raw.pickerWaitSeconds <= 7_200
+        ? raw.pickerWaitSeconds
+        : 1_800,
     ...(typeof raw?.worker === "string" ? { worker: raw.worker } : {}),
     ...(permissionMode ? { permissionMode } : {}),
     ...(typeof raw?.model === "string" ? { model: raw.model } : {}),
@@ -165,8 +179,47 @@ async function relayPendingPermissions(
 
 const server: Plugin = async ({ directory }, rawOptions) => {
   const configured = optionsFrom(rawOptions)
+  if (
+    configured.picker &&
+    (configured.permissionMode !== "bypass" || !configured.acceptDevelopmentChannelRisk)
+  ) {
+    throw new Error(
+      "OpenClaude picker mode requires permissionMode=bypass and acceptDevelopmentChannelRisk=true because model providers cannot relay interactive Claude permissions",
+    )
+  }
+  const picker: PickerBroker | undefined = configured.picker
+    ? createPickerBroker({
+        directory,
+        worktreeMode: "current",
+        permissionMode: "bypass",
+        acceptDevelopmentChannelRisk: true,
+        waitSeconds: configured.pickerWaitSeconds,
+      })
+    : undefined
 
   return {
+    ...(picker
+      ? {
+          dispose: () => picker.close(),
+          config(input) {
+            input.provider ??= {}
+            ;(input.provider as Record<string, unknown>)[picker.providerId] =
+              pickerProviderConfig(picker)
+            return Promise.resolve()
+          },
+          "chat.headers"(
+            input: Parameters<NonNullable<Awaited<ReturnType<Plugin>>["chat.headers"]>>[0],
+            output: Parameters<NonNullable<Awaited<ReturnType<Plugin>>["chat.headers"]>>[1],
+          ) {
+            if (input.model.providerID !== picker.providerId) return Promise.resolve()
+            output.headers.authorization = `Bearer ${picker.token}`
+            output.headers["x-openclaude-session-id"] = input.sessionID
+            output.headers["x-openclaude-message-id"] = input.message.id
+            output.headers["x-openclaude-agent"] = input.agent
+            return Promise.resolve()
+          },
+        }
+      : {}),
     tool: {
       claude_worker: tool({
         description:
@@ -260,6 +313,11 @@ const server: Plugin = async ({ directory }, rawOptions) => {
           const id = workerId(args.worker, configured.worker, context.directory)
           context.metadata({ title: `Claude: sending to ${id}` })
           let worker = await workerSnapshot(id)
+          if (worker?.owner?.kind === "opencode_picker") {
+            throw new Error(
+              `Claude worker ${id} is reserved for OpenCode picker session ${worker.owner.session_id}; send through model ${worker.owner.provider_id}/${worker.owner.model} instead`,
+            )
+          }
           const autoStart = args.start_if_missing ?? configured.autoStart
           if (!worker?.online && autoStart) {
             await askForLaunchRisks(

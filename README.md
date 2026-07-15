@@ -1,126 +1,103 @@
 # OpenClaude
 
-OpenClaude gives OpenCode two complementary ways to use a persistent, conversational Claude Code session without routing Claude subscription credentials through OpenCode. Claude can be selected directly from OpenCode's model picker, or delegated to through OpenCode tools while another model remains the orchestrator. In both modes Claude runs as the first-party CLI in tmux, receives turns through Anthropic's official Channel protocol, uses its normal tools, and replies through a correlated MCP tool.
+OpenClaude connects the first-party Claude Code CLI to OpenCode without passing Claude subscription credentials through OpenCode. Use Claude Code either as a selectable OpenCode model or as a persistent conversational worker behind OpenCode tools.
 
-It also surfaces Claude's native tool activity, worktree location, and official Claude.ai 5-hour and 7-day usage windows inside OpenCode.
+Claude runs in a manager-owned tmux session, receives turns through Anthropic's Channel protocol, keeps its native tools and MCP servers, and returns correlated replies through a local MCP bridge. OpenClaude also surfaces Claude's tool activity, worktree, and official Claude.ai 5-hour and 7-day usage windows inside OpenCode.
+
+> [!IMPORTANT]
+> OpenClaude is an independent OpenCode plugin. It is not affiliated with, endorsed by, or sponsored by Anthropic or the OpenCode project. Claude and Claude Code are trademarks of Anthropic PBC.
 
 > [!WARNING]
-> Custom Claude Channels are still a research preview. Claude requires `--dangerously-load-development-channels server:openclaude`. OpenClaude can confirm that warning for unattended starts only when you explicitly opt in.
+> Custom Claude Channels are a research preview. Claude Code requires `--dangerously-load-development-channels server:openclaude`. Model-picker mode additionally requires Claude's permissions-bypass mode because an OpenCode provider request cannot pause for Claude's native permission UI.
 
-## What works
+## Features
 
-- Persistent, multi-turn Claude sessions in manager-owned tmux sessions
-- Selectable `openclaude/sonnet`, `openclaude/opus`, and `openclaude/fable` models in OpenCode
-- Official two-way `claude/channel` messages; tmux output is never scraped as the conversation protocol
-- Normal Claude Code `Read`, `Edit`, `Write`, `Bash`, agent, skill, and MCP tool use
-- One durable, correlated request at a time per worker, with progress/final/question/error replies
-- `current`, OpenClaude-managed `external`, and Claude-native worktree modes for direct/tool workers
-- Normal Claude permissions with authenticated native permission relay for direct/tool workers
-- Explicit `bypass` mode using Claude's own `--dangerously-skip-permissions`
-- Tool lifecycle visibility through read-only Claude hooks
-- Real Claude.ai subscription limit status from Claude's official status-line JSON
-- Separate OpenCode server and TUI plugin entries
-- CLI lifecycle and diagnostic commands
-
-## Architecture
-
-```text
-OpenCode /models ── authenticated loopback model adapter ── session-owned worker ─┐
-OpenCode tools ───────────────────────────────────────────── named worker ─────────┼─ Claude Channel MCP ─ Claude Code in tmux
-OpenCode TUI status / openclaude CLI ───────── private worker registry ────────────┘
-```
-
-Each worker has a private runtime directory under `~/.local/state/openclaude/workers/<id>/`. Its API bearer token is stored separately with mode `0600`; the endpoint binds to an ephemeral loopback port. The model adapter uses another random loopback bearer held only in the OpenCode plugin process. Requests and replies are persisted before delivery. Hook tool inputs are omitted by default.
+- Persistent, multi-turn Claude Code sessions managed in tmux
+- `openclaude/sonnet`, `openclaude/opus`, and `openclaude/fable` in OpenCode's model picker
+- OpenCode tools for starting, inspecting, messaging, and stopping named Claude workers
+- Official two-way Channel messages; tmux output is never scraped as the conversation protocol
+- Claude Code's normal file, shell, agent, skill, and MCP tools
+- Native Claude permission relay for named workers, plus an explicit bypass mode
+- Current-checkout, OpenClaude-managed, and Claude-native worktree modes
+- Durable correlated requests, generation fencing, and one active request per worker
+- Claude tool lifecycle and official subscription-limit status in the OpenCode TUI
+- Loopback-only authenticated bridges and private runtime state
 
 ## Requirements
 
-- Claude Code 2.1.196 or newer (2.1.206 tested). OpenClaude relies on prompt-correlated hooks added in this range.
-- A Claude.ai login that can use Channels; Team/Enterprise organizations must enable them
-- OpenCode 1.17.18 or newer for the optional OpenCode plugins
-- Bun 1.2 or newer
+- macOS or Linux
+- [Claude Code](https://docs.anthropic.com/en/docs/claude-code) 2.1.196 or newer; 2.1.206 is tested
+- A Claude.ai account that can use Channels; Team and Enterprise organizations must enable them
+- [OpenCode](https://opencode.ai) 1.17.18 or newer
+- [Bun](https://bun.sh) 1.2 or newer
 - tmux and Git
 
-## Build
+Every teammate runs OpenClaude locally with their own Claude Code login and eligible seat. Do not share Claude account credentials, copy Claude authentication material into OpenCode, or expose one user's loopback provider as a shared team service. Team and Enterprise administrators must enable Channels for the organization.
+
+Run the environment check after installation:
 
 ```sh
-cd /Users/mvid/Development/reliq/openclaude
-bun install
-bun run verify
+bunx @reliqlabs/openclaude doctor
 ```
 
-The CLI is then available at `./dist/cli.js`. To put it on your PATH during development:
+## Install
+
+Install the server and TUI plugin globally for your OpenCode user:
 
 ```sh
-bun link
+opencode plugin --global @reliqlabs/openclaude
 ```
 
-## Start a worker directly
+Omit `--global` to install it only for the current project. OpenCode detects both package targets and updates its server and TUI configuration. Restart OpenCode after installation.
 
-Share the current directory or an OpenCode-owned worktree:
+The standalone lifecycle CLI is optional. Install it when you want to start, inspect, attach to, or stop workers outside OpenCode:
 
 ```sh
-openclaude start app \
-  --cwd "$PWD" \
-  --worktree current \
-  --permission-mode bypass \
-  --accept-development-channel-risk
+bun add --global @reliqlabs/openclaude
+openclaude doctor
 ```
 
-The two dangerous choices are intentionally separate:
+For source development, see [CONTRIBUTING.md](./CONTRIBUTING.md).
 
-- `--permission-mode bypass` passes Claude's documented `--dangerously-skip-permissions` flag and disables remote permission relay.
-- `--accept-development-channel-risk` confirms Claude's custom-Channel warning inside the manager-owned tmux pane. Without it, attach and confirm manually with `openclaude attach app`.
+## Choose a mode
 
-For a permissioned worker, omit both flags or select `manual`, `acceptEdits`, `auto`, or `plan`. Pending native Claude permission prompts appear in status and can be answered once with `openclaude allow` or `openclaude deny`.
+Installing the plugin enables the named-worker tools with safe defaults. Model-picker mode is opt-in because it grants standing consent to both Claude's development-Channel warning and permissions bypass.
 
-Send a turn:
+| Mode | Invocation | Best for |
+|---|---|---|
+| Model picker | Select `openclaude/sonnet`, `openclaude/opus`, or `openclaude/fable` | Let Claude Code own the complete turn with its native tools |
+| Worker tools | Ask the selected OpenCode model to call `claude_send`, `claude_wait`, or `claude_worker` | Delegate bounded work while another model remains the orchestrator |
+| Standalone CLI | Run `openclaude start` and `openclaude send` | Automation, diagnostics, and direct worker lifecycle control |
 
-```sh
-openclaude send app "Inspect the failing tests and fix the root cause"
-```
+### Named-worker tools
 
-Or submit asynchronously:
+With the default plugin configuration, OpenCode receives four tools:
 
-```sh
-openclaude send app "Run the full migration" --no-wait
-openclaude wait app <request-id> --timeout 600
-```
+- `claude_worker` starts, lists, inspects, or stops workers.
+- `claude_send` sends a turn and optionally waits for the response.
+- `claude_wait` polls an asynchronous request.
+- `claude_permission` allows or denies a native Claude permission request.
 
-## Worktrees
+For example, ask a tool-capable OpenCode model:
 
-`--worktree current`
-: Launches in the supplied `--cwd`. From an OpenCode tool this is `context.directory`, so an OpenCode-owned linked worktree is shared automatically. This is the default.
+> Use `claude_send` to ask worker `reviewer` to inspect the current diff with Sonnet, then summarize Claude's findings.
 
-`--worktree external`
-: OpenClaude creates a linked Git worktree under its runtime root (or `--worktree-path`) from `HEAD` (or `--base-ref`). This is useful when OpenClaude owns the isolation but OpenCode also needs the deterministic path.
+Named workers can use normal Claude permissions. When Claude requests a native tool permission, OpenClaude relays it through OpenCode's permission UI and delivers the authenticated, request-correlated decision back to that worker.
 
-`--worktree claude`
-: Launches Claude with `--worktree <name>`. Claude owns worktree creation and cleanup behavior; its actual path and branch are discovered from status-line JSON.
+### Model picker
 
-OpenClaude never removes a worktree or branch when stopping a worker.
-
-A resumed worker is restricted to its original project and worktree mode/path. To reuse a worker name in a different launch context, start it with `--fresh --replace`; OpenClaude will fail any unfinished old request rather than replaying it and risking duplicate tool actions.
-
-## Install in OpenCode
-
-After building, run this from the repository where you use OpenCode:
-
-```sh
-opencode plugin /Users/mvid/Development/reliq/openclaude
-```
-
-OpenCode detects the two package exports and updates the project's server and TUI config files. With the tested 1.17.19 install these were `.opencode/opencode.json` and `.opencode/tui.json`; an existing `.jsonc` config is reused. Restart OpenCode after installation.
-
-For your likely bypassed-worker setup, configure the server entry with options equivalent to:
+Enable picker mode in the server-side OpenCode config. `opencode plugin` reports the exact config path it updated; use the package entry it created and add these options:
 
 ```jsonc
 {
+  "$schema": "https://opencode.ai/config.json",
   "plugin": [
     [
-      "/Users/mvid/Development/reliq/openclaude",
+      "@reliqlabs/openclaude",
       {
         "picker": true,
         "pickerWaitSeconds": 1800,
+        "autoStart": false,
         "permissionMode": "bypass",
         "acceptDevelopmentChannelRisk": true,
         "worktreeMode": "current",
@@ -132,96 +109,93 @@ For your likely bypassed-worker setup, configure the server entry with options e
 }
 ```
 
-The TUI entry remains a plain file plugin:
+Keep the TUI entry added by the installer as a plain package string; picker options belong only in the server config. `autoStart: false` prevents named-worker tools in this shared tuple from silently inheriting picker mode's bypass setting; start named workers explicitly with a safer permission mode.
 
-```jsonc
-{
-  "plugin": [
-    "/Users/mvid/Development/reliq/openclaude"
-  ]
-}
-```
-
-`picker: true` dynamically registers the three `openclaude/*` models. Picker mode requires `permissionMode: "bypass"` and `acceptDevelopmentChannelRisk: true`: those settings are standing consent for both Claude's permissions bypass and its development-Channel warning. `pickerWaitSeconds` defaults to 1800 and accepts 1–7200 seconds.
-
-If an OpenCode model using the worker tools tries to escalate to bypass mode, accept the Channel warning, replace a worker, or select an arbitrary worktree path through tool arguments without that standing consent, OpenCode asks for permission first.
-
-## Two OpenCode modes
-
-Enabling picker mode does not remove the worker tools.
-
-| Mode | How to invoke it | Best for |
-|---|---|---|
-| Model picker | Select `openclaude/sonnet`, `openclaude/opus`, or `openclaude/fable` in `/models` | Letting Claude Code drive the whole turn with its own native tools |
-| Worker tools | Keep another OpenCode model selected and ask it to call `claude_send`, `claude_wait`, or `claude_worker` | Delegating bounded work while OpenCode remains the orchestrator |
-
-### Model picker
-
-Restart OpenCode, run `/models`, search for **OpenClaude (Claude Code)**, and select **Claude Code Sonnet**, **Claude Code Opus**, or **Claude Code Fable**. The same models are available headlessly:
+Restart OpenCode, run `/models`, search for **OpenClaude (Claude Code)**, and select a Claude Code model. Headless use works too:
 
 ```sh
 opencode run --model openclaude/sonnet "Inspect this repository and run its tests"
 ```
 
-To make Sonnet the project default, add this top-level setting to `.opencode/opencode.json` (it is distinct from the plugin option named `model`):
+Picker mode creates a dedicated Claude session for each OpenCode session and model. It supports only OpenCode's writable `build` agent: `plan`, background, and custom agents can carry tool restrictions that cannot be enforced inside a bypassed Claude Code process, so they fail closed. OpenClaude forwards text system/developer instructions and visible user/assistant history when bootstrapping the worker, then sends only new turns while that transcript remains compatible. Reverting, editing, or incompatibly compacting the transcript causes OpenClaude to replace the picker worker and bootstrap a fresh Claude session. Configure `small_model` to use a non-OpenClaude model for background work.
 
-```jsonc
-"model": "openclaude/sonnet"
+Picker workers always share OpenCode's current checkout, including a linked worktree. Claude's native tools run inside Claude Code and appear in OpenClaude status; they are not represented as OpenCode-native tool calls. Responses currently stream heartbeats followed by one final text chunk. When the OpenCode plugin shuts down, it generation-fences and stops the picker workers it owns; their Claude session metadata remains available for a safe resume on the next OpenCode launch.
+
+> [!CAUTION]
+> Picker mode launches Claude with `--dangerously-skip-permissions`. Claude can read, modify, execute, and use credentials available to its operating-system account. The supported deployment is to run OpenCode, this plugin, and Claude together inside a per-project container or VM with minimal credential mounts and restricted network access. A Git worktree is not a security boundary. Host-level bypass is at your own risk, even for a trusted repository.
+
+## Direct CLI example
+
+Start a named worker in the current checkout:
+
+```sh
+openclaude start reviewer \
+  --cwd "$PWD" \
+  --worktree current \
+  --permission-mode manual
 ```
 
-OpenCode also uses its top-level `small_model` for automatic work such as session titles. Pointing that at an already configured lightweight non-OpenClaude model avoids spending Claude allowance and creating a persistent Claude worker just to name a session. For example, this installation uses:
+Claude may initially wait for project trust or Channel consent. Attach to its real terminal and answer the prompt:
 
-```jsonc
-"small_model": "openai/gpt-5.3-codex-spark"
+```sh
+openclaude attach reviewer
 ```
 
-OpenClaude creates a dedicated Claude session for each OpenCode session, selected Claude model, and OpenCode agent lane. It sends only new turns while the OpenCode transcript still matches that Claude session. If visible history is reverted, edited, or compacted incompatibly, OpenClaude replaces the picker worker and bootstraps a fresh Claude session from the visible user/assistant transcript.
+For unattended development-channel confirmation, opt in explicitly:
 
-Picker workers always share OpenCode's current checkout. That includes a linked worktree when OpenCode itself was started inside one. Picker mode is bypass-only because a model-provider request cannot pause for native permission relay.
-
-Claude's Read/Edit/Bash/MCP/agent tools run inside Claude Code. Their lifecycle is recorded for `claude_worker status`, while the TUI shows worker state and usage limits; they are not emitted as OpenCode-native tool calls. Picker responses currently support text only and stream heartbeats followed by one final content chunk rather than token-by-token output.
-
-### Worker tools
-
-Keep any tool-capable OpenCode model selected and ask it to delegate, for example:
-
-> Use `claude_send` to ask worker `reviewer` to inspect the current diff with Sonnet, then return Claude's findings.
-
-OpenCode gains these tools:
-
-- `claude_worker`: start, list, inspect, or stop workers
-- `claude_send`: send a conversational turn and optionally wait for the answer
-- `claude_wait`: poll an asynchronous request
-- `claude_permission`: explicitly allow or deny one native Claude permission request
-
-These named workers can use relayed permissions or explicit bypass, and can run in `current`, OpenClaude-managed `external`, or Claude-native worktrees. They are intentionally separate from model-picker sessions; `claude_send` refuses to target a picker-owned worker.
-
-The TUI shows compact worker and usage state next to the session prompt and details in the compositional sidebar content slot. For picker sessions it follows the worker belonging to the currently visible OpenCode session.
-
-## Usage and limit status
-
-OpenClaude does not scrape `/usage`, OAuth tokens, tmux text, or private Anthropic endpoints. Each worker gets a dedicated Claude status-line collector. For Claude.ai Pro/Max, Claude publishes these fields after the first API response:
-
-```json
-{
-  "rate_limits": {
-    "five_hour": { "used_percentage": 101, "resets_at": 1783971000 },
-    "seven_day": { "used_percentage": 42, "resets_at": 1784487600 }
-  }
-}
+```sh
+openclaude start reviewer \
+  --cwd "$PWD" \
+  --worktree current \
+  --permission-mode manual \
+  --accept-development-channel-risk
 ```
 
-The observed percentage can exceed 100 when a session limit has already been reached. `openclaude status`, the OpenCode prompt slot, and sidebar preserve the reported value and reset timestamp. These are subscription windows, not API-key per-minute headers.
+The two dangerous choices are separate: `--permission-mode bypass` controls Claude permissions, while `--accept-development-channel-risk` confirms the custom-Channel warning.
 
-When Claude rejects a turn because of a session limit, its `StopFailure` hook is converted into a durable failed reply and the worker is released instead of remaining permanently busy. Picker mode maps subscription rate limits to a provider error while retaining the official 5-hour and 7-day status for the TUI.
+Send a turn synchronously or asynchronously:
 
-## Tool events
+```sh
+openclaude send reviewer "Inspect the failing tests and fix the root cause"
 
-The worker settings add bounded synchronous logging hooks for session, native tool, message, stop, failure, and cwd-change events. Each command hook has a 10-second timeout. OpenCode status shows recent tool names and phases. Claude's built-in tools still execute entirely inside Claude Code; they do not masquerade as OpenCode-native tool calls.
+openclaude send reviewer "Run the full migration" --no-wait --json
+openclaude wait reviewer <request-id> --timeout 600
+```
 
-Tool arguments are not stored. For local debugging only, start or replace a worker with `OPENCLAUDE_LOG_TOOL_INPUTS=1` to retain bounded, key-redacted previews. Commands and file contents can still contain secrets in values, so leave this disabled for normal use.
+## Worktrees
 
-`AskUserQuestion` is blocked with instructions to use the Channel reply tool so a detached worker cannot wait forever on its own terminal UI.
+`current` (default)
+: Claude runs in the supplied directory. From an OpenCode tool this is OpenCode's current checkout, including an OpenCode-owned linked worktree.
+
+`external`
+: OpenClaude creates a linked Git worktree under its private runtime root, or at `--worktree-path`, from `HEAD` or `--base-ref`. OpenCode can use the deterministic path too.
+
+`claude`
+: Claude Code receives `--worktree <name>` and owns worktree creation. OpenClaude discovers its actual path and branch from Claude's status-line data.
+
+OpenClaude never removes a worktree or branch when stopping a worker. A resumed worker is restricted to its original project and launch context. To reuse a name with different settings, use `--fresh --replace`; unfinished prior work is marked failed rather than replayed.
+
+## Usage limits and status
+
+OpenClaude reads Claude's official status-line JSON. It does not scrape `/usage`, OAuth tokens, tmux text, or private Anthropic endpoints. After the first Claude API response, status can include the Claude.ai five-hour and seven-day windows:
+
+```text
+reviewer: idle · Claude Sonnet
+  limits: 5h 31% used (resets 2:00 PM)
+          7d 42% used (resets Friday 9:00 AM)
+```
+
+Use `openclaude status`, `claude_worker status`, or the OpenCode prompt/sidebar widget. Claude may report percentages over 100 after a session limit is reached; OpenClaude preserves the reported value and reset time.
+
+When Claude rejects a turn because of a subscription limit, OpenClaude records a durable failed reply and releases the worker. Picker mode maps the failure to a provider rate-limit error while retaining usage status for the TUI.
+
+## Runtime data and security
+
+Worker state lives under `${XDG_STATE_HOME:-~/.local/state}/openclaude/` or `OPENCLAUDE_HOME`. Directories use mode `0700`; tokens and state files use `0600`. Prompts, replies, worker metadata, and bounded hook events are stored there to support recovery and correlation.
+
+Hook tool inputs are omitted by default. `OPENCLAUDE_LOG_TOOL_INPUTS=1` enables bounded, key-redacted previews for local debugging, but command strings and values can still contain secrets.
+
+Read [SECURITY.md](./SECURITY.md) before enabling bypass mode or processing untrusted repositories.
 
 ## CLI reference
 
@@ -229,6 +203,7 @@ Tool arguments are not stored. For local debugging only, start or replace a work
 openclaude start <worker> [options]
 openclaude send <worker> <message...> [--timeout 120]
 openclaude wait <worker> <request-id> [--timeout 120]
+openclaude request <worker> <request-id> [--json]
 openclaude status [worker] [--json]
 openclaude list [--json]
 openclaude attach <worker>
@@ -237,33 +212,28 @@ openclaude stop <worker>
 openclaude doctor [--json]
 ```
 
-Run `openclaude help` for all start flags.
+Run `openclaude help` for every start flag. The complete plugin option table is in [docs/configuration.md](./docs/configuration.md); operational recovery is covered by [docs/troubleshooting.md](./docs/troubleshooting.md).
 
 ## Current constraints
 
-- Channels are a Claude research preview and the development consent is required on every worker launch.
-- A worker accepts one active request at a time. This deliberately avoids Claude combining queued Channel events into one turn.
-- Delivery to Claude has no protocol acknowledgment; the reply tool is the authoritative completion acknowledgment.
-- A direct/tool `send` or `wait` timeout does not interrupt Claude or free the active turn. Continue with `claude_wait`/`openclaude wait`, or explicitly stop the worker if cancellation is required. A picker timeout or cancellation instead stops and marks its dedicated worker for a fresh session to prevent conversation drift; cancellation allows a brief reconnect grace so an OpenCode transport retry can reattach to the same durable turn.
-- Project trust and MCP-server consent dialogs cannot use permission relay. Attach to the worker for those.
-- Exact usage data appears only for Claude.ai subscribers and only after the first API response.
-- Progress and tool events are hook summaries; the final reply tool remains the source of truth.
-- Picker mode ignores system/tool-result messages and attachments, uses the current worktree only, and returns final text rather than OpenCode-native tool blocks.
-- Changing picker model or OpenCode agent lane creates another Claude session. Auxiliary lanes can therefore consume Claude allowance unless OpenCode's `small_model` routes them elsewhere.
+- Channels remain a Claude research preview, and consent is required on each worker launch.
+- A worker accepts one active request at a time so Claude cannot combine queued Channel events into a single turn.
+- Delivery has no separate Channel acknowledgment. A correlated terminal reply becomes authoritative only when Claude's matching Stop hook confirms that its agent loop ended.
+- A named-worker `send` or `wait` timeout does not cancel Claude. Continue waiting or stop the worker explicitly. Picker cancellation instead replaces its dedicated worker after a short retry grace to avoid conversation drift.
+- Project-trust and MCP-server consent dialogs require attaching to the tmux session.
+- Exact usage data is available only for Claude.ai subscribers after an API response.
+- Picker mode currently supports text only. Attachments, OpenCode tool-result messages, and OpenCode-native tool blocks are not forwarded.
+- Changing the picker model creates another Claude session and can consume additional allowance. Picker mode supports only OpenCode's `build` agent; route `plan`, custom agents, and OpenCode's `small_model` to non-OpenClaude models.
+- Windows is not supported because the runtime currently requires tmux and POSIX filesystem permissions.
 
 ## Prior art
 
-The closest existing project is [claude-channel-cli](https://github.com/aaronn/claude-channel-cli), which already provides a strong generic agent-to-Claude Channel transport. [Agent Bridge](https://github.com/raysonmeng/agent-bridge) provides a mature Claude/Codex daemon, with OpenCode listed as a future adapter. [`opencode-claude-code-plugin`](https://github.com/khalilgharbaoui/opencode-claude-code-plugin) integrates `claude --print`/PTY as an OpenCode provider rather than using Channels.
+- [claude-channel-cli](https://github.com/aaronn/claude-channel-cli) provides a generic agent-to-Claude Channel transport.
+- [Agent Bridge](https://github.com/raysonmeng/agent-bridge) provides a Claude/Codex daemon and broader bridge architecture.
+- [opencode-claude-code-plugin](https://github.com/khalilgharbaoui/opencode-claude-code-plugin) exposes `claude --print`/PTY as an OpenCode provider.
 
-OpenClaude's provider facade and named-worker tools are both backed by the same Channel transport rather than `--print` output or terminal scraping. Its other differentiators are the OpenCode TUI integration, managed tmux lifecycle, three direct/tool worktree modes, official usage status, tool hooks, explicit bypass mode, and native Channel permission relay.
+OpenClaude's provider facade and named-worker tools share one Channel transport rather than parsing terminal or `--print` output.
 
-## Development
+## License
 
-```sh
-bun run check
-bun test
-bun run build
-bun run verify
-```
-
-The tests start the real MCP Channel server against a fake Claude MCP client and verify authentication, concurrent admission/replies, prompt correlation, permission relay, rate-limit reconciliation, stale-generation fencing, and transport-close recovery without consuming Claude quota. Picker broker tests cover authentication, model/agent isolation, retries, incremental transcript synchronization, reset behavior, streaming, limits, and provider metadata with a fake worker runtime. Separate tests cover lifecycle locking, resume safety, external worktrees, status preservation, and session-aware TUI worker selection.
+MIT. See [LICENSE](./LICENSE). The packed TUI contains a small OpenTUI Solid runtime slice; its notices are in [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md).

@@ -1,7 +1,9 @@
 #!/usr/bin/env bun
-import type { ClaudeStatus } from "./types.js"
+import { withWorkerLock } from "./runtime/lock.js"
 import { atomicWriteJson, readJson, workerPaths } from "./runtime/paths.js"
+import { readWorkerState } from "./runtime/state.js"
 import { mergeClaudeStatus } from "./runtime/status.js"
+import type { ClaudeStatus } from "./types.js"
 
 async function readStdin(): Promise<string> {
   return new Response(Bun.stdin.stream()).text()
@@ -9,7 +11,8 @@ async function readStdin(): Promise<string> {
 
 async function main(): Promise<void> {
   const workerId = process.env.OPENCLAUDE_WORKER_ID
-  if (!workerId) return
+  const generation = process.env.OPENCLAUDE_GENERATION
+  if (!workerId || !generation) return
 
   let input: Record<string, unknown>
   try {
@@ -18,10 +21,16 @@ async function main(): Promise<void> {
     return
   }
 
-  const statusPath = workerPaths(workerId).status
-  const previous = await readJson<ClaudeStatus>(statusPath)
-  const status = mergeClaudeStatus(previous, input)
-  await atomicWriteJson(statusPath, status)
+  const status = await withWorkerLock(workerId, async () => {
+    const state = await readWorkerState(workerId)
+    if (!state || state.generation !== generation) return undefined
+    const statusPath = workerPaths(workerId).status
+    const previous = await readJson<ClaudeStatus>(statusPath)
+    const next = mergeClaudeStatus(previous, input)
+    await atomicWriteJson(statusPath, next)
+    return next
+  })
+  if (!status) return
 
   const model = status.model?.display_name ?? status.model?.id ?? "Claude"
   const fiveHour = status.rate_limits?.five_hour?.used_percentage

@@ -8,8 +8,8 @@ import type {
   WorkerSnapshot,
   WorkerState,
 } from "../types.js"
-import { assertRequestId, atomicWriteJson, readJson, runtimeRoot, workerPaths } from "./paths.js"
 import { withWorkerLock } from "./lock.js"
+import { assertRequestId, atomicWriteJson, readJson, runtimeRoot, workerPaths } from "./paths.js"
 
 export async function readWorkerState(id: string, home?: string): Promise<WorkerState | undefined> {
   return readJson<WorkerState>(workerPaths(id, home).state)
@@ -31,11 +31,7 @@ export async function writePickerCursor(
     id,
     async () => {
       const state = await readWorkerState(id, home)
-      if (
-        !state ||
-        state.generation !== generation ||
-        state.owner?.kind !== "opencode_picker"
-      ) {
+      if (!state || state.generation !== generation || state.owner?.kind !== "opencode_picker") {
         return false
       }
       const current = state.picker_cursor ?? null
@@ -120,7 +116,10 @@ export function processExists(pid: number | undefined): boolean {
   }
 }
 
-export async function workerSnapshot(id: string, home?: string): Promise<WorkerSnapshot | undefined> {
+export async function workerSnapshot(
+  id: string,
+  home?: string,
+): Promise<WorkerSnapshot | undefined> {
   const state = await readWorkerState(id, home)
   if (!state) return undefined
   const [status, recent_events] = await Promise.all([
@@ -141,7 +140,10 @@ export async function workerSnapshot(id: string, home?: string): Promise<WorkerS
 export async function listWorkerIds(home?: string): Promise<string[]> {
   try {
     const entries = await readdir(join(runtimeRoot(home), "workers"), { withFileTypes: true })
-    return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort()
+    return entries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort()
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
     throw error
@@ -149,6 +151,8 @@ export async function listWorkerIds(home?: string): Promise<string[]> {
 }
 
 export async function listWorkerSnapshots(home?: string): Promise<WorkerSnapshot[]> {
-  const snapshots = await Promise.all((await listWorkerIds(home)).map((id) => workerSnapshot(id, home)))
+  const snapshots = await Promise.all(
+    (await listWorkerIds(home)).map((id) => workerSnapshot(id, home)),
+  )
   return snapshots.filter((snapshot): snapshot is WorkerSnapshot => snapshot !== undefined)
 }

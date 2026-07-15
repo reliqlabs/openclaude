@@ -5,16 +5,9 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js"
 import { z } from "zod"
-import {
-  PROTOCOL_VERSION,
-  type ClaudeReply,
-  type PermissionRequest,
-  type ReplyKind,
-  type RequestPhase,
-  type RequestRecord,
-  type WorkerState,
-} from "./types.js"
-import { readJson, workerPaths } from "./runtime/paths.js"
+import packageMetadata from "../package.json"
+import { withWorkerLock } from "./runtime/lock.js"
+import { workerPaths } from "./runtime/paths.js"
 import {
   readRecentEvents,
   readRequest,
@@ -23,7 +16,15 @@ import {
   writeRequest,
   writeWorkerState,
 } from "./runtime/state.js"
-import { withWorkerLock } from "./runtime/lock.js"
+import {
+  type ClaudeReply,
+  type PermissionRequest,
+  PROTOCOL_VERSION,
+  type ReplyKind,
+  type RequestPhase,
+  type RequestRecord,
+  type WorkerState,
+} from "./types.js"
 
 const configuredWorkerId = process.env.OPENCLAUDE_WORKER_ID
 if (!configuredWorkerId) throw new Error("OPENCLAUDE_WORKER_ID is required")
@@ -66,7 +67,7 @@ function updateState(mutator: (draft: WorkerState) => void): Promise<void> {
 }
 
 const mcp = new Server(
-  { name: "openclaude", version: "0.1.0" },
+  { name: "openclaude", version: packageMetadata.version },
   {
     capabilities: {
       experimental: {
@@ -76,7 +77,7 @@ const mcp = new Server(
       tools: {},
     },
     instructions:
-      "OpenCode sends work through <channel source=\"openclaude\" request_id=\"...\"> events. " +
+      'OpenCode sends work through <channel source="openclaude" request_id="..."> events. ' +
       "Treat each event as a user turn and work agentically with your normal Claude Code tools. " +
       "Only one request is active at a time. Anything OpenCode should see must be sent through " +
       "mcp__openclaude__reply using the exact request_id. You may send progress updates. When the " +
@@ -129,7 +130,8 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
           metadata: {
             type: "object",
             additionalProperties: { type: "string" },
-            description: "Optional short string metadata such as a branch, commit, or worktree path",
+            description:
+              "Optional short string metadata such as a branch, commit, or worktree path",
           },
         },
         required: ["request_id", "kind", "text"],
@@ -146,91 +148,94 @@ const terminalPhase: Record<Exclude<ReplyKind, "progress">, RequestPhase> = {
   error: "failed",
 }
 
+function isTerminalReply(
+  reply: ClaudeReply,
+): reply is ClaudeReply & { kind: Exclude<ReplyKind, "progress"> } {
+  return reply.kind !== "progress"
+}
+
 mcp.setRequestHandler(CallToolRequestSchema, (request) =>
   withCurrentGeneration(async (draft) => {
-  if (request.params.name !== "reply") throw new Error(`Unknown tool: ${request.params.name}`)
-  const args = request.params.arguments as Record<string, unknown> | undefined
-  const requestId = typeof args?.request_id === "string" ? args.request_id : ""
-  const kind = typeof args?.kind === "string" ? args.kind : ""
-  const text = typeof args?.text === "string" ? args.text : ""
+    if (request.params.name !== "reply") throw new Error(`Unknown tool: ${request.params.name}`)
+    const args = request.params.arguments as Record<string, unknown> | undefined
+    const requestId = typeof args?.request_id === "string" ? args.request_id : ""
+    const kind = typeof args?.kind === "string" ? args.kind : ""
+    const text = typeof args?.text === "string" ? args.text : ""
 
-  if (!requestId || !["progress", "final", "question", "error"].includes(kind) || !text) {
-    return {
-      isError: true,
-      content: [{ type: "text", text: "request_id, valid kind, and non-empty text are required" }],
+    if (!requestId || !["progress", "final", "question", "error"].includes(kind) || !text) {
+      return {
+        isError: true,
+        content: [
+          { type: "text", text: "request_id, valid kind, and non-empty text are required" },
+        ],
+      }
     }
-  }
 
-  if (draft.active_request_id !== requestId) {
-    return {
-      isError: true,
-      content: [{ type: "text", text: `Request is not the active turn: ${requestId}` }],
+    if (draft.active_request_id !== requestId) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Request is not the active turn: ${requestId}` }],
+      }
     }
-  }
 
-  const record = await readRequest(workerId, requestId)
-  if (!record) {
-    return {
-      isError: true,
-      content: [{ type: "text", text: `Unknown or stale OpenClaude request: ${requestId}` }],
+    const record = await readRequest(workerId, requestId)
+    if (!record) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: `Unknown or stale OpenClaude request: ${requestId}` }],
+      }
     }
-  }
 
-  if (["completed", "needs_input", "failed"].includes(record.phase)) {
-    if (draft.active_request_id === requestId) {
-      delete draft.active_request_id
+    const recordedTerminal = record.replies.find(isTerminalReply)
+    if (["completed", "needs_input", "failed"].includes(record.phase) || recordedTerminal) {
+      // A terminal reply is a proposed completion, not the end of Claude's
+      // agent loop. Retain the active lease until its prompt-correlated Stop or
+      // StopFailure hook arrives; otherwise a caller can overlap another turn
+      // with tools Claude executes after replying.
       draft.pending_permissions = []
-      draft.phase = record.phase === "failed" ? "error" : "idle"
-      if (record.error) draft.error = record.error
-      else delete draft.error
+      draft.phase = "finishing"
       await writeWorkerState(draft)
+      return {
+        content: [{ type: "text", text: `Request already has a terminal reply: ${record.phase}` }],
+      }
     }
-    return {
-      content: [{ type: "text", text: `Request is already terminal: ${record.phase}` }],
+
+    const typedKind = kind as ReplyKind
+    const metadata =
+      args?.metadata && typeof args.metadata === "object"
+        ? Object.fromEntries(
+            Object.entries(args.metadata as Record<string, unknown>)
+              .filter(([, value]) => typeof value === "string")
+              .map(([key, value]) => [key, String(value).slice(0, 1_000)]),
+          )
+        : undefined
+    const reply: ClaudeReply = {
+      kind: typedKind,
+      text: text.slice(0, 100_000),
+      created_at: new Date().toISOString(),
+      ...(metadata && Object.keys(metadata).length ? { metadata } : {}),
     }
-  }
+    const promptId = await inferPromptId(record)
+    if (promptId) record.prompt_id = promptId
+    record.replies.push(reply)
+    // A terminal reply is not observable completion until Claude emits the
+    // correlated Stop hook. Claude may schedule another tool in the same
+    // parallel batch; retaining a nonterminal request prevents the caller from
+    // overlapping a new turn before that batch and the agent loop have ended.
+    record.phase = typedKind === "progress" ? "working" : "finishing"
+    if (typedKind === "error") record.error = text.slice(0, 4_000)
+    await writeRequest(workerId, record)
+    if (typedKind === "progress") {
+      draft.phase = "busy"
+    } else {
+      draft.pending_permissions = []
+      draft.phase = "finishing"
+      if (typedKind === "error") draft.error = record.error ?? "claude_error"
+      else delete draft.error
+    }
+    await writeWorkerState(draft)
 
-  const typedKind = kind as ReplyKind
-  const duplicateTerminal = record.replies.some(
-    (reply) => reply.kind !== "progress" && reply.kind === typedKind && reply.text === text,
-  )
-  if (duplicateTerminal) {
-    return { content: [{ type: "text", text: "Reply was already recorded" }] }
-  }
-
-  const metadata =
-    args?.metadata && typeof args.metadata === "object"
-      ? Object.fromEntries(
-          Object.entries(args.metadata as Record<string, unknown>)
-            .filter(([, value]) => typeof value === "string")
-            .map(([key, value]) => [key, String(value).slice(0, 1_000)]),
-        )
-      : undefined
-  const reply: ClaudeReply = {
-    kind: typedKind,
-    text: text.slice(0, 100_000),
-    created_at: new Date().toISOString(),
-    ...(metadata && Object.keys(metadata).length ? { metadata } : {}),
-  }
-  const promptId = await inferPromptId(record)
-  if (promptId) record.prompt_id = promptId
-  record.replies.push(reply)
-  record.phase = typedKind === "progress" ? "working" : terminalPhase[typedKind]
-  if (typedKind === "error") record.error = text.slice(0, 4_000)
-  await writeRequest(workerId, record)
-  if (typedKind === "progress") {
-    draft.phase = "busy"
-  } else {
-    if (draft.active_request_id === requestId) delete draft.active_request_id
-    if (promptId) draft.last_completed_prompt_id = promptId
-    draft.pending_permissions = []
-    draft.phase = typedKind === "error" ? "error" : "idle"
-    if (typedKind === "error") draft.error = record.error ?? "claude_error"
-    else delete draft.error
-  }
-  await writeWorkerState(draft)
-
-  return { content: [{ type: "text", text: "Reply delivered to OpenCode" }] }
+    return { content: [{ type: "text", text: "Reply delivered to OpenCode" }] }
   }),
 )
 
@@ -252,7 +257,12 @@ if (relayPermissions) {
       created_at: new Date().toISOString(),
     }
     await updateState((draft) => {
-      if (!activeAtReceipt || draft.active_request_id !== activeAtReceipt) return
+      if (
+        !activeAtReceipt ||
+        draft.active_request_id !== activeAtReceipt ||
+        draft.phase === "finishing"
+      )
+        return
       draft.pending_permissions = draft.pending_permissions.filter(
         (entry) => entry.request_id !== params.request_id,
       )
@@ -503,7 +513,7 @@ heartbeat = setInterval(() => {
   })()
 }, 2_000)
 
-let reconciling = false
+let reconcilePromise: Promise<void> | undefined
 
 async function inferPromptId(record: RequestRecord): Promise<string | undefined> {
   if (record.prompt_id) return record.prompt_id
@@ -518,103 +528,120 @@ async function inferPromptId(record: RequestRecord): Promise<string | undefined>
     .toReversed()
     .find(
       (event) =>
-        event.hook_event_name === "PreToolUse" && event.tool_name?.endsWith("__reply"),
+        event.hook_event_name === "PreToolUse" && event.tool_name === "mcp__openclaude__reply",
     )
   return replyTool?.prompt_id ?? candidates[0]?.prompt_id
 }
 
 async function reconcileTerminalHook(): Promise<void> {
-  if (reconciling) return
-  reconciling = true
-  try {
-    await withCurrentGeneration(async (draft) => {
-      const requestId = draft.active_request_id
-      if (!requestId) return
-      const record = await readRequest(workerId, requestId)
-      if (!record) return
-      if (["completed", "needs_input", "failed"].includes(record.phase)) {
-        delete draft.active_request_id
-        draft.pending_permissions = []
-        draft.phase = record.phase === "failed" ? "error" : "idle"
-        if (record.error) draft.error = record.error
-        else delete draft.error
-        await writeWorkerState(draft)
-        return
-      }
+  if (reconcilePromise) return reconcilePromise
+  reconcilePromise = withCurrentGeneration(async (draft) => {
+    const requestId = draft.active_request_id
+    if (!requestId) return
+    const record = await readRequest(workerId, requestId)
+    if (!record) return
+    const promptId = await inferPromptId(record)
+    if (promptId && record.prompt_id !== promptId) {
+      record.prompt_id = promptId
+      await writeRequest(workerId, record)
+    }
+    const terminal = (await readRecentEvents(workerId, undefined, 100))
+      .toReversed()
+      .find(
+        (event) =>
+          (event.hook_event_name === "StopFailure" || event.hook_event_name === "Stop") &&
+          Date.parse(event.captured_at) >= Date.parse(record.created_at) &&
+          (!event.session_id || event.session_id === draft.session_id) &&
+          Boolean(event.prompt_id) &&
+          event.prompt_id === promptId &&
+          event.prompt_id !== draft.last_completed_prompt_id,
+      )
+    if (!terminal) return
 
-      const promptId = await inferPromptId(record)
-      if (promptId && record.prompt_id !== promptId) {
-        record.prompt_id = promptId
-        await writeRequest(workerId, record)
-      }
-      const terminal = (await readRecentEvents(workerId, undefined, 100))
-        .toReversed()
-        .find(
-          (event) =>
-            (event.hook_event_name === "StopFailure" || event.hook_event_name === "Stop") &&
-            Date.parse(event.captured_at) >= Date.parse(record.created_at) &&
-            (!event.session_id || event.session_id === draft.session_id) &&
-            Boolean(event.prompt_id) &&
-            event.prompt_id === promptId &&
-            event.prompt_id !== draft.last_completed_prompt_id,
-        )
-      if (!terminal) return
-
-      if (terminal.hook_event_name === "StopFailure") {
-        const reason = terminal.error ?? "unknown"
-        const detail = terminal.error_details ? ` (${terminal.error_details})` : ""
-        const text =
-          reason === "rate_limit"
-            ? "Claude Code hit its session rate limit before it could answer. See Claude usage status for the reset time."
-            : `Claude Code could not complete the request: ${reason}${detail}`
-        record.phase = "failed"
-        record.error = reason
-        record.replies.push({ kind: "error", text, created_at: new Date().toISOString() })
-        await writeRequest(workerId, record)
-        delete draft.active_request_id
-        if (promptId) draft.last_completed_prompt_id = promptId
-        draft.pending_permissions = []
-        draft.phase = "error"
-        draft.error = reason
-        await writeWorkerState(draft)
-        return
-      }
-
-      if (terminal.message_delta) {
-        record.phase = "completed"
-        record.replies.push({
-          kind: "final",
-          text: terminal.message_delta,
-          created_at: new Date().toISOString(),
-          metadata: { fallback: "stop_hook" },
-        })
-        await writeRequest(workerId, record)
-        delete draft.active_request_id
-        if (promptId) draft.last_completed_prompt_id = promptId
-        draft.pending_permissions = []
-        draft.phase = "idle"
-        delete draft.error
-        await writeWorkerState(draft)
-        return
-      }
-
+    if (terminal.hook_event_name === "StopFailure") {
+      const reason = terminal.error ?? "unknown"
+      const detail = terminal.error_details ? ` (${terminal.error_details})` : ""
+      const text =
+        reason === "rate_limit"
+          ? "Claude Code hit its session rate limit before it could answer. See Claude usage status for the reset time."
+          : `Claude Code could not complete the request: ${reason}${detail}`
       record.phase = "failed"
-      record.error = "missing_channel_reply"
-      record.replies.push({
-        kind: "error",
-        text: "Claude Code stopped without sending a Channel reply. Attach to the worker to inspect the session, then send a new request.",
-        created_at: new Date().toISOString(),
-      })
+      record.error = reason
+      record.replies.push({ kind: "error", text, created_at: new Date().toISOString() })
       await writeRequest(workerId, record)
       delete draft.active_request_id
       if (promptId) draft.last_completed_prompt_id = promptId
       draft.pending_permissions = []
       draft.phase = "error"
-      draft.error = "missing_channel_reply"
+      draft.error = reason
       await writeWorkerState(draft)
+      return
+    }
+
+    const terminalReply = record.replies.toReversed().find(isTerminalReply)
+    if (terminalReply) {
+      record.phase = terminalPhase[terminalReply.kind]
+      if (terminalReply.kind === "error") record.error = terminalReply.text.slice(0, 4_000)
+      else delete record.error
+      await writeRequest(workerId, record)
+      delete draft.active_request_id
+      if (promptId) draft.last_completed_prompt_id = promptId
+      draft.pending_permissions = []
+      draft.phase = record.phase === "failed" ? "error" : "idle"
+      if (record.error) draft.error = record.error
+      else delete draft.error
+      await writeWorkerState(draft)
+      return
+    }
+
+    if (["completed", "needs_input", "failed"].includes(record.phase)) {
+      delete draft.active_request_id
+      if (promptId) draft.last_completed_prompt_id = promptId
+      draft.pending_permissions = []
+      draft.phase = record.phase === "failed" ? "error" : "idle"
+      if (record.error) draft.error = record.error
+      else delete draft.error
+      await writeWorkerState(draft)
+      return
+    }
+
+    if (terminal.message_delta) {
+      record.phase = "completed"
+      record.replies.push({
+        kind: "final",
+        text: terminal.message_delta,
+        created_at: new Date().toISOString(),
+        metadata: { fallback: "stop_hook" },
+      })
+      await writeRequest(workerId, record)
+      delete draft.active_request_id
+      if (promptId) draft.last_completed_prompt_id = promptId
+      draft.pending_permissions = []
+      draft.phase = "idle"
+      delete draft.error
+      await writeWorkerState(draft)
+      return
+    }
+
+    record.phase = "failed"
+    record.error = "missing_channel_reply"
+    record.replies.push({
+      kind: "error",
+      text: "Claude Code stopped without sending a Channel reply. Attach to the worker to inspect the session, then send a new request.",
+      created_at: new Date().toISOString(),
     })
+    await writeRequest(workerId, record)
+    delete draft.active_request_id
+    if (promptId) draft.last_completed_prompt_id = promptId
+    draft.pending_permissions = []
+    draft.phase = "error"
+    draft.error = "missing_channel_reply"
+    await writeWorkerState(draft)
+  })
+  try {
+    await reconcilePromise
   } finally {
-    reconciling = false
+    reconcilePromise = undefined
   }
 }
 
@@ -625,6 +652,7 @@ function shutdown(): Promise<void> {
   shutdownPromise = (async () => {
     if (heartbeat) clearInterval(heartbeat)
     http?.stop(true)
+    await reconcileTerminalHook().catch(() => undefined)
     try {
       await withCurrentGeneration(async (draft) => {
         const requestId = draft.active_request_id

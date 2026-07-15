@@ -1,6 +1,6 @@
-import { join } from "node:path"
-import { chmod } from "node:fs/promises"
 import { Database } from "bun:sqlite"
+import { chmod } from "node:fs/promises"
+import { join } from "node:path"
 import { ensurePrivateDir, workerDir } from "./paths.js"
 
 const localTails = new Map<string, Promise<void>>()

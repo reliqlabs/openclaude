@@ -5,10 +5,12 @@ node_modules/
 dist/
 coverage/
 *.tgz
+*.tsbuildinfo
 
 # Local runtime and worktree state
 .openclaude/
 .claude/worktrees/
+.opencode/
 
 # Environment files and logs
 .env

@@ -56,7 +56,11 @@ export function eventFromHook(
   return event
 }
 
-export async function appendHookEvent(workerId: string, event: HookEvent, home?: string): Promise<void> {
+export async function appendHookEvent(
+  workerId: string,
+  event: HookEvent,
+  home?: string,
+): Promise<void> {
   const paths = workerPaths(workerId, home)
   await ensurePrivateDir(paths.dir)
   try {

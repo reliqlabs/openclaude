@@ -1,5 +1,4 @@
 #!/usr/bin/env bun
-import { attachCommand, doctor, startWorker, stopWorker } from "./manager.js"
 import {
   decidePermission,
   getRequest,
@@ -8,11 +7,13 @@ import {
   waitForRequest,
   workerSnapshot,
 } from "./client.js"
+import { attachCommand, doctor, startWorker, stopWorker } from "./manager.js"
 import type { RequestRecord, StartWorkerOptions, WorkerSnapshot } from "./types.js"
 
 const HELP = `openclaude — persistent Claude Code Channel workers for OpenCode
 
 Usage:
+  openclaude --version
   openclaude start <worker> [options]
   openclaude send <worker> <message...> [--timeout 120]
   openclaude wait <worker> <request-id> [--timeout 120]
@@ -23,6 +24,7 @@ Usage:
   openclaude deny <worker> <permission-id>
   openclaude stop <worker>
   openclaude doctor [--json]
+  openclaude request <worker> <request-id> [--json]
 
 Start options:
   --cwd <path>                 Project directory (default: current directory)
@@ -40,28 +42,49 @@ Start options:
 
 Send options:
   --no-wait                   Return the request id immediately
-  --timeout <seconds>         Wait timeout (default: 120)
-  --json                      Machine-readable output
 
-Use '-' as the message to read it from stdin.`
+Send and wait options:
+  --timeout <seconds>         Wait timeout (default: 120)
+
+General options:
+  -h, --help                  Show this help
+  -v, --version               Show the OpenClaude version
+  --json                      Machine-readable output where supported
+
+Blocking send/wait exits with 1 when Claude fails the request and 2 when the
+timeout expires while it is still active. --no-wait exits successfully after
+submission. Use '-' or omit the message to read it from stdin.`
 
 interface ParsedArgs {
   positionals: string[]
   flags: Map<string, string | boolean>
 }
 
-function parseArgs(args: string[]): ParsedArgs {
+const BOOLEAN_FLAGS = new Set([
+  "json",
+  "no-wait",
+  "fresh",
+  "replace",
+  "bypass-permissions",
+  "accept-development-channel-risk",
+  "help",
+  "version",
+])
+
+const VALUE_FLAGS = new Set([
+  "cwd",
+  "worktree",
+  "worktree-name",
+  "worktree-path",
+  "base-ref",
+  "model",
+  "permission-mode",
+  "timeout",
+])
+
+export function parseArgs(args: string[]): ParsedArgs {
   const positionals: string[] = []
   const flags = new Map<string, string | boolean>()
-  const booleanFlags = new Set([
-    "json",
-    "no-wait",
-    "fresh",
-    "replace",
-    "bypass-permissions",
-    "accept-development-channel-risk",
-    "help",
-  ])
 
   let positionalOnly = false
   for (let index = 0; index < args.length; index++) {
@@ -71,19 +94,39 @@ function parseArgs(args: string[]): ParsedArgs {
       positionalOnly = true
       continue
     }
+    if (!positionalOnly && (value === "-h" || value === "-v")) {
+      const name = value === "-h" ? "help" : "version"
+      if (flags.has(name)) throw new Error(`Option may only be specified once: ${value}`)
+      flags.set(name, true)
+      continue
+    }
     if (positionalOnly || !value.startsWith("--")) {
+      if (!positionalOnly && value.startsWith("-")) throw new Error(`Unknown option: ${value}`)
       positionals.push(value)
       continue
     }
-    const [rawName, inline] = value.slice(2).split("=", 2)
-    if (!rawName) continue
+    const option = value.slice(2)
+    const separator = option.indexOf("=")
+    const rawName = separator === -1 ? option : option.slice(0, separator)
+    const inline = separator === -1 ? undefined : option.slice(separator + 1)
+    if (!rawName) throw new Error(`Invalid option: ${value}`)
+    if (!BOOLEAN_FLAGS.has(rawName) && !VALUE_FLAGS.has(rawName)) {
+      throw new Error(`Unknown option: --${rawName}`)
+    }
+    if (flags.has(rawName)) throw new Error(`Option may only be specified once: --${rawName}`)
     if (inline !== undefined) {
+      if (BOOLEAN_FLAGS.has(rawName)) {
+        throw new Error(`--${rawName} is a boolean flag and does not accept a value`)
+      }
+      if (!inline) throw new Error(`Missing value for --${rawName}`)
       flags.set(rawName, inline)
-    } else if (booleanFlags.has(rawName)) {
+    } else if (BOOLEAN_FLAGS.has(rawName)) {
       flags.set(rawName, true)
     } else {
       const next = args[index + 1]
-      if (!next || next.startsWith("--")) throw new Error(`Missing value for --${rawName}`)
+      if (!next || next.startsWith("--") || next === "-h" || next === "-v") {
+        throw new Error(`Missing value for --${rawName}`)
+      }
       flags.set(rawName, next)
       index++
     }
@@ -91,9 +134,71 @@ function parseArgs(args: string[]): ParsedArgs {
   return { positionals, flags }
 }
 
+const FLAGS_BY_COMMAND: Record<string, readonly string[]> = {
+  start: [
+    "cwd",
+    "worktree",
+    "worktree-name",
+    "worktree-path",
+    "base-ref",
+    "model",
+    "permission-mode",
+    "bypass-permissions",
+    "accept-development-channel-risk",
+    "fresh",
+    "replace",
+    "json",
+  ],
+  send: ["timeout", "no-wait", "json"],
+  wait: ["timeout", "json"],
+  status: ["json"],
+  list: ["json"],
+  attach: [],
+  allow: ["json"],
+  deny: ["json"],
+  stop: ["json"],
+  doctor: ["json"],
+  request: ["json"],
+}
+
+export function validateFlags(command: string, parsed: ParsedArgs): void {
+  const allowed = new Set([...(FLAGS_BY_COMMAND[command] ?? []), "help", "version"])
+  for (const name of parsed.flags.keys()) {
+    if (!allowed.has(name)) throw new Error(`Unknown option for ${command}: --${name}`)
+  }
+}
+
+const POSITIONAL_COUNTS: Record<string, readonly [minimum: number, maximum: number]> = {
+  start: [1, 1],
+  send: [1, Number.POSITIVE_INFINITY],
+  wait: [2, 2],
+  status: [0, 1],
+  list: [0, 0],
+  attach: [1, 1],
+  allow: [2, 2],
+  deny: [2, 2],
+  stop: [1, 1],
+  doctor: [0, 0],
+  request: [2, 2],
+}
+
+export function validatePositionals(command: string, parsed: ParsedArgs): void {
+  const expected = POSITIONAL_COUNTS[command]
+  if (!expected) return
+  const [minimum, maximum] = expected
+  if (parsed.positionals.length < minimum || parsed.positionals.length > maximum) {
+    const usage = HELP.split("\n").find((line) => line.startsWith(`  openclaude ${command}`))
+    throw new Error(usage?.trimStart() ?? `Invalid arguments for ${command}`)
+  }
+}
+
 function flag(parsed: ParsedArgs, name: string): string | undefined {
   const value = parsed.flags.get(name)
   return typeof value === "string" ? value : undefined
+}
+
+function enabled(parsed: ParsedArgs, name: string): boolean {
+  return parsed.flags.get(name) === true
 }
 
 function required(value: string | undefined, label: string): string {
@@ -136,7 +241,9 @@ function formatWorker(worker: WorkerSnapshot): string {
       `          ${week ? `7d ${Math.round(week.used_percentage)}% used (resets ${formatTime(week.resets_at)})` : "7d unavailable"}`,
     )
   } else {
-    lines.push("  limits: unavailable until this subscriber session completes its first API response")
+    lines.push(
+      "  limits: unavailable until this subscriber session completes its first API response",
+    )
   }
   if (worker.active_request_id) lines.push(`  request: ${worker.active_request_id}`)
   for (const permission of worker.pending_permissions) {
@@ -153,13 +260,68 @@ function formatRequest(record: RequestRecord): string {
   return replies || `Request ${record.id}: ${record.phase}`
 }
 
+export function formatDoctor(report: Record<string, unknown>): string {
+  const executables = (report.executables ?? {}) as Record<string, string | null>
+  const versions = (report.versions ?? {}) as Record<string, string>
+  const claude = (report.claude ?? {}) as {
+    supported?: boolean
+    auth?: { loggedIn?: boolean; authMethod?: unknown; subscriptionType?: unknown }
+  }
+  const runtime = (report.runtime ?? {}) as { path?: unknown; writable?: boolean }
+  const issues = Array.isArray(report.issues) ? report.issues.map(String) : []
+  const names = ["bun", "claude", "tmux", "git", "opencode"]
+  const lines = names.map((name) => {
+    const available = Boolean(executables[name])
+    return `${available ? "✓" : "✗"} ${name}${versions[name] ? ` ${versions[name]}` : ""}`
+  })
+  lines.push(
+    `${claude.supported ? "✓" : "✗"} Claude Code supported`,
+    `${claude.auth?.loggedIn ? "✓" : "✗"} Claude Code authenticated${
+      claude.auth?.subscriptionType ? ` (${String(claude.auth.subscriptionType)})` : ""
+    }`,
+    `${runtime.writable ? "✓" : "✗"} runtime writable${runtime.path ? `: ${String(runtime.path)}` : ""}`,
+  )
+  if (issues.length) {
+    lines.push("", "Issues:", ...issues.map((issue) => `- ${issue}`))
+  }
+  return lines.join("\n")
+}
+
+export function blockingRequestExitCode(record: Pick<RequestRecord, "phase">): 0 | 1 | 2 {
+  if (record.phase === "failed") return 1
+  if (record.phase === "completed" || record.phase === "needs_input") return 0
+  return 2
+}
+
+function markBlockingRequestResult(record: RequestRecord): void {
+  const code = blockingRequestExitCode(record)
+  if (code !== 0) process.exitCode = code
+}
+
+function printIncompleteRequestHint(worker: string, record: RequestRecord): void {
+  if (blockingRequestExitCode(record) !== 2) return
+  process.stdout.write(
+    `Request still ${record.phase}; wait with: openclaude wait ${worker} ${record.id}\n`,
+  )
+}
+
+async function version(): Promise<string> {
+  const metadata = (await Bun.file(new URL("../package.json", import.meta.url)).json()) as {
+    version?: unknown
+  }
+  if (typeof metadata.version !== "string" || !metadata.version) {
+    throw new Error("Package version is unavailable")
+  }
+  return metadata.version
+}
+
 async function commandStart(parsed: ParsedArgs): Promise<WorkerSnapshot> {
   const id = required(parsed.positionals[0], "worker name")
   const mode = (flag(parsed, "worktree") ?? "current") as StartWorkerOptions["worktreeMode"]
   if (!mode || !["current", "external", "claude"].includes(mode)) {
     throw new Error("--worktree must be current, external, or claude")
   }
-  const requestedPermission = parsed.flags.has("bypass-permissions")
+  const requestedPermission = enabled(parsed, "bypass-permissions")
     ? "bypass"
     : flag(parsed, "permission-mode")
   if (
@@ -177,18 +339,16 @@ async function commandStart(parsed: ParsedArgs): Promise<WorkerSnapshot> {
     id,
     cwd: flag(parsed, "cwd") ?? process.cwd(),
     worktreeMode: mode,
-    resume: !parsed.flags.has("fresh"),
-    replace: parsed.flags.has("replace"),
-    acceptDevelopmentChannelRisk: parsed.flags.has("accept-development-channel-risk"),
+    resume: !enabled(parsed, "fresh"),
+    replace: enabled(parsed, "replace"),
+    acceptDevelopmentChannelRisk: enabled(parsed, "accept-development-channel-risk"),
     ...(worktreeName ? { worktreeName } : {}),
     ...(worktreePath ? { externalWorktreePath: worktreePath } : {}),
     ...(baseRef ? { externalBaseRef: baseRef } : {}),
     ...(model ? { model } : {}),
     ...(requestedPermission
       ? {
-          permissionMode: requestedPermission as NonNullable<
-            StartWorkerOptions["permissionMode"]
-          >,
+          permissionMode: requestedPermission as NonNullable<StartWorkerOptions["permissionMode"]>,
         }
       : {}),
   }
@@ -201,18 +361,38 @@ async function commandSend(parsed: ParsedArgs): Promise<RequestRecord> {
   const text = rawMessage === "-" || !rawMessage ? await stdinText() : rawMessage
   if (!text) throw new Error("Message is empty")
   const record = await sendMessage(id, text)
-  if (parsed.flags.has("no-wait")) return record
+  if (enabled(parsed, "no-wait")) return record
   return waitForRequest(id, record.id, { timeoutMs: timeoutSeconds(parsed) * 1_000 })
 }
 
 async function main(): Promise<void> {
   const command = process.argv[2]
   const parsed = parseArgs(process.argv.slice(3))
-  if (!command || command === "help" || command === "--help" || parsed.flags.has("help")) {
+  if (
+    !command ||
+    command === "help" ||
+    command === "--help" ||
+    command === "-h" ||
+    enabled(parsed, "help")
+  ) {
     process.stdout.write(`${HELP}\n`)
     return
   }
-  const jsonOutput = parsed.flags.has("json")
+  if (
+    command === "version" ||
+    command === "--version" ||
+    command === "-v" ||
+    enabled(parsed, "version")
+  ) {
+    process.stdout.write(`${await version()}\n`)
+    return
+  }
+  if (!Object.hasOwn(FLAGS_BY_COMMAND, command)) {
+    throw new Error(`Unknown command: ${command}\n\n${HELP}`)
+  }
+  validateFlags(command, parsed)
+  validatePositionals(command, parsed)
+  const jsonOutput = enabled(parsed, "json")
   let output: unknown
 
   switch (command) {
@@ -233,10 +413,11 @@ async function main(): Promise<void> {
     case "send": {
       const record = await commandSend(parsed)
       output = record
+      if (!enabled(parsed, "no-wait")) markBlockingRequestResult(record)
       if (!jsonOutput) {
         process.stdout.write(`${formatRequest(record)}\n`)
-        if (!["completed", "needs_input", "failed"].includes(record.phase)) {
-          process.stdout.write(`Request still ${record.phase}; wait with: openclaude wait ${parsed.positionals[0]} ${record.id}\n`)
+        if (!enabled(parsed, "no-wait")) {
+          printIncompleteRequestHint(parsed.positionals[0] as string, record)
         }
         return
       }
@@ -248,8 +429,11 @@ async function main(): Promise<void> {
       output = await waitForRequest(id, requestId, {
         timeoutMs: timeoutSeconds(parsed) * 1_000,
       })
+      markBlockingRequestResult(output as RequestRecord)
       if (!jsonOutput) {
-        process.stdout.write(`${formatRequest(output as RequestRecord)}\n`)
+        const record = output as RequestRecord
+        process.stdout.write(`${formatRequest(record)}\n`)
+        printIncompleteRequestHint(id, record)
         return
       }
       break
@@ -260,7 +444,9 @@ async function main(): Promise<void> {
       if (!jsonOutput) {
         const workers = Array.isArray(output) ? output : output ? [output] : []
         process.stdout.write(
-          workers.length ? `${workers.map(formatWorker).join("\n\n")}\n` : "No OpenClaude workers found.\n",
+          workers.length
+            ? `${workers.map(formatWorker).join("\n\n")}\n`
+            : "No OpenClaude workers found.\n",
         )
         return
       }
@@ -271,7 +457,9 @@ async function main(): Promise<void> {
       if (!jsonOutput) {
         const workers = output as WorkerSnapshot[]
         process.stdout.write(
-          workers.length ? `${workers.map(formatWorker).join("\n\n")}\n` : "No OpenClaude workers found.\n",
+          workers.length
+            ? `${workers.map(formatWorker).join("\n\n")}\n`
+            : "No OpenClaude workers found.\n",
         )
         return
       }
@@ -282,10 +470,24 @@ async function main(): Promise<void> {
       const id = required(parsed.positionals[0], "worker name")
       const requestId = required(parsed.positionals[1], "permission id")
       output = await decidePermission(id, requestId, command === "allow" ? "allow" : "deny")
+      if (!jsonOutput) {
+        process.stdout.write(
+          `${command === "allow" ? "Allowed" : "Denied"} Claude permission ${requestId} for ${id}.\n`,
+        )
+        return
+      }
       break
     }
     case "stop": {
-      output = await stopWorker(required(parsed.positionals[0], "worker name"))
+      const id = required(parsed.positionals[0], "worker name")
+      output = await stopWorker(id)
+      if (!output) throw new Error(`Unknown OpenClaude worker: ${id}`)
+      if (!jsonOutput) {
+        process.stdout.write(
+          `Stopped ${id}. Its worktree and saved Claude session were preserved.\n`,
+        )
+        return
+      }
       break
     }
     case "attach": {
@@ -297,9 +499,15 @@ async function main(): Promise<void> {
         stderr: "inherit",
       })
       process.exit(await child.exited)
+      return
     }
     case "doctor": {
       output = await doctor()
+      if ((output as Record<string, unknown>).ok !== true) process.exitCode = 1
+      if (!jsonOutput) {
+        process.stdout.write(`${formatDoctor(output as Record<string, unknown>)}\n`)
+        return
+      }
       break
     }
     case "request": {
@@ -307,6 +515,10 @@ async function main(): Promise<void> {
         required(parsed.positionals[0], "worker name"),
         required(parsed.positionals[1], "request id"),
       )
+      if (!jsonOutput) {
+        process.stdout.write(`${formatRequest(output as RequestRecord)}\n`)
+        return
+      }
       break
     }
     default:
@@ -318,7 +530,9 @@ async function main(): Promise<void> {
   )
 }
 
-main().catch((error) => {
-  process.stderr.write(`openclaude: ${error instanceof Error ? error.message : String(error)}\n`)
-  process.exit(1)
-})
+if (import.meta.main) {
+  main().catch((error) => {
+    process.stderr.write(`openclaude: ${error instanceof Error ? error.message : String(error)}\n`)
+    process.exit(1)
+  })
+}

@@ -3,11 +3,11 @@ import { OpenClaudeHttpError } from "../src/client.js"
 import {
   createPickerBroker,
   extractPickerTurn,
+  type PickerBroker,
+  type PickerRuntime,
   pickerProviderConfig,
   pickerRequestId,
   pickerWorkerId,
-  type PickerBroker,
-  type PickerRuntime,
 } from "../src/opencode/provider.js"
 import {
   PROTOCOL_VERSION,
@@ -61,13 +61,21 @@ class FakeRuntime implements PickerRuntime {
   readonly workers = new Map<string, WorkerSnapshot>()
   readonly requests = new Map<string, RequestRecord>()
   readonly starts: StartWorkerOptions[] = []
-  readonly sends: Array<{ workerId: string; text: string; requestId: string }> = []
+  readonly sends: Array<{
+    workerId: string
+    text: string
+    requestId: string
+    expectedGeneration?: string
+  }> = []
   readonly stopAttempts: Array<{ id: string; expectedGeneration?: string }> = []
   outcome: "final" | "question" | "rate_limit" | "pending" = "final"
   rotateGenerationAfterReset = false
   sendConflict = false
   deferWait = false
+  deferStart = false
+  rotateBeforeSend = false
   private resolveDeferredWait: (() => void) | undefined
+  private resolveDeferredStart: (() => void) | undefined
 
   async workerSnapshot(id: string): Promise<WorkerSnapshot | undefined> {
     return this.workers.get(id)
@@ -75,19 +83,47 @@ class FakeRuntime implements PickerRuntime {
 
   async startWorker(options: StartWorkerOptions): Promise<WorkerSnapshot> {
     this.starts.push(options)
+    const previous = this.workers.get(options.id)
+    if (
+      options.expectedPreviousGeneration !== undefined &&
+      (options.expectedPreviousGeneration === null
+        ? previous !== undefined
+        : previous?.generation !== options.expectedPreviousGeneration)
+    ) {
+      throw new Error(`Worker ${options.id} changed before start`)
+    }
     const worker = snapshot(options)
     this.workers.set(options.id, worker)
+    if (this.deferStart) {
+      await new Promise<void>((resolve) => {
+        this.resolveDeferredStart = resolve
+      })
+    }
     return worker
+  }
+
+  completeDeferredStart(): void {
+    const resolve = this.resolveDeferredStart
+    if (!resolve) throw new Error("no deferred picker start is active")
+    this.resolveDeferredStart = undefined
+    resolve()
   }
 
   async sendMessage(
     workerId: string,
     text: string,
-    options: { requestId?: string } = {},
+    options: { requestId?: string; expectedGeneration?: string } = {},
   ): Promise<RequestRecord> {
+    const worker = this.workers.get(workerId)
+    if (this.rotateBeforeSend && worker) {
+      this.rotateBeforeSend = false
+      worker.generation = crypto.randomUUID()
+    }
+    if (!worker || options.expectedGeneration !== worker.generation) {
+      throw new Error(`OpenClaude worker ${workerId} was stopped or replaced during this operation`)
+    }
     const requestId = options.requestId ?? crypto.randomUUID()
     if (this.sendConflict) {
-      const worker = this.workers.get(workerId)
       if (worker) {
         worker.active_request_id = "another-request"
         worker.phase = "busy"
@@ -109,12 +145,25 @@ class FakeRuntime implements PickerRuntime {
       updated_at: now,
       replies: [],
     }
-    this.sends.push({ workerId, text, requestId })
+    this.sends.push({
+      workerId,
+      text,
+      requestId,
+      ...(options.expectedGeneration ? { expectedGeneration: options.expectedGeneration } : {}),
+    })
     this.requests.set(requestId, record)
     return record
   }
 
-  async getRequest(_workerId: string, requestId: string): Promise<RequestRecord> {
+  async getRequest(
+    workerId: string,
+    requestId: string,
+    options: { expectedGeneration?: string } = {},
+  ): Promise<RequestRecord> {
+    const worker = this.workers.get(workerId)
+    if (!worker || options.expectedGeneration !== worker.generation) {
+      throw new Error(`OpenClaude worker ${workerId} was stopped or replaced during this operation`)
+    }
     const record = this.requests.get(requestId)
     if (!record) throw new OpenClaudeHttpError("not found", 404, {})
     return record
@@ -150,11 +199,11 @@ class FakeRuntime implements PickerRuntime {
   }
 
   async waitForRequest(
-    _workerId: string,
+    workerId: string,
     requestId: string,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; expectedGeneration?: string } = {},
   ): Promise<RequestRecord> {
-    const record = await this.getRequest(_workerId, requestId)
+    const record = await this.getRequest(workerId, requestId, options)
     if (record.phase !== "sent") return record
     if (this.outcome === "pending") return record
     if (this.deferWait) {
@@ -255,7 +304,7 @@ function body(prompt: string, stream = false): string {
     model: "sonnet",
     stream,
     messages: [
-      { role: "system", content: "OpenCode system prompt that must not be replayed" },
+      { role: "system", content: "Follow the OpenCode project instructions" },
       { role: "user", content: prompt },
     ],
   })
@@ -270,9 +319,9 @@ describe("OpenClaude picker provider", () => {
       { role: "user", content: [{ type: "text", text: "Follow up" }] },
     ])
     expect(turn.latest).toBe("Follow up")
+    expect(turn.bootstrap).toContain("OpenCode system instruction: system")
     expect(turn.bootstrap).toContain("User: First")
     expect(turn.bootstrap).toContain("Assistant: Earlier answer")
-    expect(turn.bootstrap).not.toContain("system")
     expect(() =>
       extractPickerTurn([
         { role: "user", content: "Inspect this" },
@@ -321,7 +370,14 @@ describe("OpenClaude picker provider", () => {
     expect(first.status).toBe(200)
     expect(await first.json()).toMatchObject({
       model: "sonnet",
-      choices: [{ message: { role: "assistant", content: "Claude handled: Do work" } }],
+      choices: [
+        {
+          message: {
+            role: "assistant",
+            content: expect.stringContaining("Follow the OpenCode project instructions"),
+          },
+        },
+      ],
       usage: { prompt_tokens: 30, completion_tokens: 5, total_tokens: 35 },
     })
     expect(runtime.starts).toHaveLength(1)
@@ -364,31 +420,94 @@ describe("OpenClaude picker provider", () => {
     })
   })
 
-  test("isolates agent lanes and returns a valid SSE final response", async () => {
+  test("rejects every non-build agent and returns a valid SSE final response", async () => {
     const runtime = new FakeRuntime()
     const broker = makeBroker(runtime)
-    const response = await fetch(`${broker.baseUrl}/v1/chat/completions`, {
+    const auxiliary = await fetch(`${broker.baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: headers(broker, { agent: "title", message: "title-call" }),
       body: body("Name this session", true),
+    })
+    expect(auxiliary.status).toBe(409)
+    expect(await auxiliary.json()).toMatchObject({
+      error: { code: "unsupported_agent", message: expect.stringContaining("build agent") },
+    })
+    expect(runtime.starts).toHaveLength(0)
+
+    for (const agent of ["plan", "custom-reviewer"]) {
+      const unsupported = await fetch(`${broker.baseUrl}/v1/chat/completions`, {
+        method: "POST",
+        headers: headers(broker, { agent, message: `${agent}-call` }),
+        body: body("Restricted work"),
+      })
+      expect(unsupported.status).toBe(409)
+      expect(await unsupported.json()).toMatchObject({ error: { code: "unsupported_agent" } })
+    }
+
+    const response = await fetch(`${broker.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: headers(broker, { agent: "build", message: "main-call" }),
+      body: body("Main work", true),
     })
     expect(response.status).toBe(200)
     expect(response.headers.get("content-type")).toContain("text/event-stream")
     const stream = await response.text()
     expect(stream).toContain('"role":"assistant"')
-    expect(stream).toContain("Claude handled: Name this session")
+    expect(stream).toContain("Claude handled:")
+    expect(stream).toContain("Main work")
     expect(stream).toContain('"finish_reason":"stop"')
     expect(stream.match(/data: \[DONE\]/g)).toHaveLength(1)
-    expect(runtime.starts[0]?.owner).toMatchObject({ agent: "title" })
+    expect(runtime.starts).toHaveLength(1)
+    expect(runtime.starts[0]?.owner).toMatchObject({ agent: "build" })
+  })
 
-    const main = await fetch(`${broker.baseUrl}/v1/chat/completions`, {
+  test("stops broker-owned picker workers on shutdown with generation fencing", async () => {
+    const runtime = new FakeRuntime()
+    const broker = makeBroker(runtime)
+    const response = await fetch(`${broker.baseUrl}/v1/chat/completions`, {
       method: "POST",
-      headers: headers(broker, { agent: "build", message: "main-call" }),
-      body: body("Main work"),
+      headers: headers(broker),
+      body: body("Do work"),
     })
-    expect(main.status).toBe(200)
-    expect(runtime.starts).toHaveLength(2)
-    expect(runtime.starts[0]?.id).not.toBe(runtime.starts[1]?.id)
+    expect(response.status).toBe(200)
+    const worker = [...runtime.workers.values()][0]
+    if (!worker) throw new Error("expected picker worker")
+    expect(worker?.online).toBe(true)
+
+    await broker.close()
+    expect(runtime.stopAttempts).toContainEqual({
+      id: worker.id,
+      expectedGeneration: worker.generation,
+    })
+    expect(worker?.online).toBe(false)
+  })
+
+  test("close waits for an in-flight admission and stops a worker launched during shutdown", async () => {
+    const runtime = new FakeRuntime()
+    runtime.deferStart = true
+    const broker = makeBroker(runtime)
+    const request = fetch(`${broker.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: headers(broker, { message: "closing-admission" }),
+      body: body("Do not leave this bypass worker running"),
+    }).catch(() => undefined)
+
+    for (let attempt = 0; attempt < 100 && runtime.workers.size === 0; attempt++) {
+      await Bun.sleep(5)
+    }
+    const worker = [...runtime.workers.values()][0]
+    if (!worker) throw new Error("expected a launched picker worker")
+
+    const closing = broker.close()
+    runtime.completeDeferredStart()
+    await closing
+    await request
+
+    expect(runtime.stopAttempts).toContainEqual({
+      id: worker.id,
+      expectedGeneration: worker.generation,
+    })
+    expect(worker.online).toBe(false)
   })
 
   test("a cancelled stream detaches without breaking an overlapping retry", async () => {
@@ -406,16 +525,17 @@ describe("OpenClaude picker provider", () => {
     const cancelled = new AbortController()
     const first = await request(cancelled.signal)
     const firstReader = first.body?.getReader()
-    expect(firstReader).toBeDefined()
-    expect((await firstReader!.read()).done).toBe(false)
+    if (!firstReader) throw new Error("expected a streaming response body")
+    expect((await firstReader.read()).done).toBe(false)
     cancelled.abort("connection replaced")
-    await firstReader!.cancel("connection replaced").catch(() => undefined)
+    await firstReader.cancel("connection replaced").catch(() => undefined)
 
     const retry = await request()
     expect(retry.status).toBe(200)
     runtime.completeDeferredWait()
     const stream = await retry.text()
-    expect(stream).toContain("Claude handled: Long shared turn")
+    expect(stream).toContain("Claude handled:")
+    expect(stream).toContain("Long shared turn")
     expect(stream).toContain("data: [DONE]")
     expect(runtime.sends).toHaveLength(1)
     expect(runtime.stopAttempts).toHaveLength(0)
@@ -433,9 +553,10 @@ describe("OpenClaude picker provider", () => {
       signal: cancelled.signal,
     })
     const reader = response.body?.getReader()
-    expect((await reader!.read()).done).toBe(false)
+    if (!reader) throw new Error("expected a streaming response body")
+    expect((await reader.read()).done).toBe(false)
     cancelled.abort("user cancelled")
-    await reader!.cancel("user cancelled").catch(() => undefined)
+    await reader.cancel("user cancelled").catch(() => undefined)
     await Bun.sleep(50)
 
     expect(runtime.stopAttempts).toHaveLength(1)
@@ -579,6 +700,21 @@ describe("OpenClaude picker provider", () => {
     expect(worker?.online).toBe(true)
     expect(runtime.stopAttempts).toHaveLength(1)
     expect(runtime.stopAttempts[0]?.expectedGeneration).not.toBe(worker?.generation)
+  })
+
+  test("generation-fences picker delivery when a worker is replaced before send", async () => {
+    const runtime = new FakeRuntime()
+    const broker = makeBroker(runtime)
+    runtime.rotateBeforeSend = true
+
+    const response = await fetch(`${broker.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: headers(broker, { message: "replacement-race" }),
+      body: body("Do not deliver to a replacement"),
+    })
+
+    expect(response.status).toBe(503)
+    expect(runtime.sends).toHaveLength(0)
   })
 
   test("returns questions normally and maps subscription limits to 429", async () => {

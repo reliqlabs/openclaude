@@ -24,13 +24,23 @@ const result = await Bun.build({
   splitting: true,
   sourcemap: "external",
   minify: false,
+  // Keep runtime dependencies as normal npm modules. The one exception is the
+  // OpenTUI Solid renderer: bundling its runtime path avoids shipping its
+  // build-only Babel toolchain (and an otherwise unavoidable consumer audit
+  // advisory). THIRD_PARTY_NOTICES.md carries the bundled license terms.
   external: [
+    "@modelcontextprotocol/sdk",
+    "@modelcontextprotocol/sdk/*",
     "@opencode-ai/plugin",
-    "@opencode-ai/plugin/tui",
+    "@opencode-ai/plugin/*",
     "@opentui/core",
+    "@opentui/core/*",
     "@opentui/keymap",
-    "@opentui/solid",
+    "@opentui/keymap/*",
     "solid-js",
+    "solid-js/*",
+    "zod",
+    "zod/*",
   ],
 })
 

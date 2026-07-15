@@ -23,9 +23,7 @@ export function mergeClaudeStatus(
           : {}),
       }
     : undefined
-  const hasPreservedLimits = Boolean(
-    preservedLimits && Object.keys(preservedLimits).length > 0,
-  )
+  const hasPreservedLimits = Boolean(preservedLimits && Object.keys(preservedLimits).length > 0)
   return {
     ...input,
     captured_at: capturedAt,

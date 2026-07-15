@@ -5,16 +5,12 @@ export type WorkerPhase =
   | "starting"
   | "idle"
   | "busy"
+  | "finishing"
   | "waiting_permission"
   | "offline"
   | "error"
 
-export type RequestPhase =
-  | "sent"
-  | "working"
-  | "completed"
-  | "needs_input"
-  | "failed"
+export type RequestPhase = "sent" | "working" | "finishing" | "completed" | "needs_input" | "failed"
 
 export type ReplyKind = "progress" | "final" | "question" | "error"
 
@@ -162,5 +158,7 @@ export interface StartWorkerOptions {
   replace?: boolean
   acceptDevelopmentChannelRisk?: boolean
   owner?: PickerWorkerOwner
+  /** Atomic admission fence used by callers that scoped an existing worker before launching. */
+  expectedPreviousGeneration?: string | null
   home?: string
 }

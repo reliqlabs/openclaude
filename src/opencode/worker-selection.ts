@@ -1,4 +1,4 @@
-import type { WorkerSnapshot } from "../types.js"
+import type { ClaudeStatus, WorkerSnapshot } from "../types.js"
 
 function normalizePath(path: string): string {
   return path.length > 1 ? path.replace(/\/+$/, "") : path
@@ -10,10 +10,7 @@ function matchingPathScore(
 ): { exact: boolean; preferred: boolean; specificity: number } | undefined {
   const normalizedDirectory = normalizePath(directory)
   const preferredPath = normalizePath(
-    worker.status?.worktree?.path ??
-      worker.status?.cwd ??
-      worker.worktree.path ??
-      worker.cwd,
+    worker.status?.worktree?.path ?? worker.status?.cwd ?? worker.worktree.path ?? worker.cwd,
   )
   const candidates = [
     worker.cwd,
@@ -58,20 +55,15 @@ export function selectWorkerForDirectory(
       if (!score) return []
       const pickerOwner = worker.owner?.kind === "opencode_picker" ? worker.owner : undefined
       if (pickerOwner && sessionId && pickerOwner.session_id !== sessionId) return []
-      const ownership =
-        pickerOwner
-          ? sessionId && pickerOwner.session_id === sessionId
-            ? 2
-            : 0
-          : 1
+      const ownership = pickerOwner
+        ? sessionId && pickerOwner.session_id === sessionId
+          ? 2
+          : 0
+        : 1
       const lane =
         pickerOwner && ["title", "summary", "compaction"].includes(pickerOwner.agent) ? 0 : 1
       const activity =
-        worker.phase === "busy" || worker.phase === "waiting_permission"
-          ? 2
-          : worker.online
-            ? 1
-            : 0
+        worker.phase === "busy" || worker.phase === "waiting_permission" ? 2 : worker.online ? 1 : 0
       const updated = Date.parse(worker.updated_at)
       return [
         {
@@ -97,4 +89,21 @@ export function selectWorkerForDirectory(
     )
 
   return ranked[0]?.worker
+}
+
+/** Claude.ai subscription windows are account-wide, not worker-local. Pick the
+ * newest official sample independently from the worker selected for activity. */
+export function selectFreshestRateLimits(workers: WorkerSnapshot[]): ClaudeStatus | undefined {
+  return workers
+    .map((worker) => worker.status)
+    .filter((status): status is ClaudeStatus =>
+      Boolean(status?.rate_limits?.five_hour || status?.rate_limits?.seven_day),
+    )
+    .sort((left, right) => {
+      const captured = (status: ClaudeStatus) => {
+        const value = Date.parse(status.rate_limits_captured_at ?? status.captured_at)
+        return Number.isFinite(value) ? value : 0
+      }
+      return captured(right) - captured(left)
+    })[0]
 }

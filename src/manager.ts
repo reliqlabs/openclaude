@@ -1,14 +1,13 @@
 import { createHash } from "node:crypto"
+import { constants } from "node:fs"
 import { access, mkdir, realpath, unlink } from "node:fs/promises"
-import { basename, dirname, extname, join, resolve } from "node:path"
+import { dirname, extname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
+import { waitForOnline } from "./client.js"
+import { withWorkerLock } from "./runtime/lock.js"
 import {
-  PROTOCOL_VERSION,
-  type StartWorkerOptions,
-  type WorkerSnapshot,
-  type WorkerState,
-} from "./types.js"
-import {
+  assertGitRef,
+  assertWorktreeName,
   atomicWriteJson,
   ensurePrivateDir,
   runtimeRoot,
@@ -22,8 +21,12 @@ import {
   writeRequest,
   writeWorkerState,
 } from "./runtime/state.js"
-import { withWorkerLock } from "./runtime/lock.js"
-import { waitForOnline } from "./client.js"
+import {
+  PROTOCOL_VERSION,
+  type StartWorkerOptions,
+  type WorkerSnapshot,
+  type WorkerState,
+} from "./types.js"
 
 function executable(name: string): string {
   const path = Bun.which(name)
@@ -85,11 +88,17 @@ async function acceptDevelopmentChannelRisk(tmuxSession: string): Promise<boolea
   const deadline = Date.now() + 6_000
   do {
     try {
-      const pane = await run([tmux, "capture-pane", "-p", "-t", tmuxSession])
-      if (
-        pane.stdout.includes("WARNING: Loading development channels") &&
-        pane.stdout.includes("Channels: server:openclaude")
-      ) {
+      const warningIsVisible = (text: string) =>
+        text.includes("WARNING: Loading development channels") &&
+        text.includes("Channels: server:openclaude") &&
+        !/(trust this (?:folder|project)|mcp server)/i.test(text)
+      const first = await run([tmux, "capture-pane", "-p", "-t", tmuxSession])
+      if (warningIsVisible(first.stdout)) {
+        // Narrow the terminal race: never send a blind Enter based on an old
+        // capture if Claude has already advanced to another consent prompt.
+        await Bun.sleep(100)
+        const second = await run([tmux, "capture-pane", "-p", "-t", tmuxSession])
+        if (!warningIsVisible(second.stdout)) continue
         await run([tmux, "send-keys", "-t", tmuxSession, "Enter"])
         return true
       }
@@ -172,13 +181,17 @@ export async function prepareExternalWorktree(options: StartWorkerOptions): Prom
       realpath(destination),
     ])
     if (canonicalExisting !== canonicalDestination || canonicalDestination === canonicalSource) {
-      throw new Error(`External worktree path exists but is not its own Git worktree: ${destination}`)
+      throw new Error(
+        `External worktree path exists but is not its own Git worktree: ${destination}`,
+      )
     }
     if ((await gitCommonDir(root)) !== (await gitCommonDir(destination))) {
       throw new Error(`External worktree belongs to a different Git repository: ${destination}`)
     }
     if (!(await registeredWorktrees(root)).includes(canonicalDestination)) {
-      throw new Error(`External worktree is not registered with the source repository: ${destination}`)
+      throw new Error(
+        `External worktree is not registered with the source repository: ${destination}`,
+      )
     }
     return destination
   } catch (error) {
@@ -188,18 +201,8 @@ export async function prepareExternalWorktree(options: StartWorkerOptions): Prom
   if (options.externalWorktreePath) await mkdir(dirname(destination), { recursive: true })
   else await ensurePrivateDir(dirname(destination))
   const branch = await externalBranchName(options.id)
-  await run(
-    [
-      executable("git"),
-      "worktree",
-      "add",
-      "-b",
-      branch,
-      destination,
-      options.externalBaseRef ?? "HEAD",
-    ],
-    root,
-  )
+  const baseRef = assertGitRef(options.externalBaseRef ?? "HEAD")
+  await run([executable("git"), "worktree", "add", "-b", branch, "--", destination, baseRef], root)
   return destination
 }
 
@@ -226,7 +229,11 @@ async function failActiveRequest(
   delete state.active_request_id
 }
 
-function buildSettings(workerId: string): Record<string, unknown> {
+function buildSettings(
+  workerId: string,
+  generation: string,
+  home?: string,
+): Record<string, unknown> {
   const hookCommand = runtimeCommand(entryPath("hook"))
   const commandHook = [{ hooks: [{ type: "command", command: hookCommand, timeout: 10 }] }]
   const toolHook = [
@@ -252,6 +259,8 @@ function buildSettings(workerId: string): Record<string, unknown> {
     },
     env: {
       OPENCLAUDE_WORKER_ID: workerId,
+      OPENCLAUDE_GENERATION: generation,
+      OPENCLAUDE_HOME: runtimeRoot(home),
       ...(process.env.OPENCLAUDE_LOG_TOOL_INPUTS === "1"
         ? { OPENCLAUDE_LOG_TOOL_INPUTS: "1" }
         : {}),
@@ -302,7 +311,9 @@ export async function assertResumeCompatible(
   }
   if (previous.launch) {
     if (previous.launch.model !== options.model) {
-      mismatches.push(`model ${previous.launch.model ?? "default"} -> ${options.model ?? "default"}`)
+      mismatches.push(
+        `model ${previous.launch.model ?? "default"} -> ${options.model ?? "default"}`,
+      )
     }
     if (previous.launch.permission_mode !== options.permissionMode) {
       mismatches.push(
@@ -328,6 +339,22 @@ export async function assertResumeCompatible(
   }
 }
 
+export function assertExpectedPreviousGeneration(
+  previous: WorkerState | undefined,
+  options: Pick<StartWorkerOptions, "id" | "expectedPreviousGeneration">,
+): void {
+  if (options.expectedPreviousGeneration === undefined) return
+  const matches =
+    options.expectedPreviousGeneration === null
+      ? previous === undefined
+      : previous?.generation === options.expectedPreviousGeneration
+  if (!matches) {
+    throw new Error(
+      `Worker ${options.id} changed before this start operation acquired its lifecycle lock`,
+    )
+  }
+}
+
 export async function startWorker(options: StartWorkerOptions): Promise<WorkerSnapshot> {
   await assertClaudeVersion()
   const paths = workerPaths(options.id, options.home)
@@ -338,10 +365,16 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
     options.id,
     async () => {
       const previous = await readWorkerState(options.id, options.home)
+      assertExpectedPreviousGeneration(previous, options)
       if (previous) await assertResumeCompatible(previous, options, mode)
       const tmuxSession = previous?.tmux_session ?? `openclaude-${options.id}`
       const running = await tmuxSessionExists(tmuxSession)
       if (running && !options.replace) {
+        if (!previous) {
+          throw new Error(
+            `tmux session ${tmuxSession} already exists but is not owned by OpenClaude; choose another worker name`,
+          )
+        }
         if (options.resume === false) {
           throw new Error(`Worker ${options.id} is already running; use --fresh with --replace`)
         }
@@ -353,6 +386,12 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
         ) {
           previous.development_channel_consent_at = new Date().toISOString()
           await writeWorkerState(previous, options.home)
+        }
+        const snapshot = await workerSnapshot(options.id, options.home)
+        if (previous.phase !== "starting" && !snapshot?.online) {
+          throw new Error(
+            `Worker ${options.id} still has a live tmux session, but its Channel bridge is offline. Inspect it with ${attachCommand(previous)}, then restart it with --replace to resume the same Claude session.`,
+          )
         }
         return { tmuxSession, launched: false, generation: previous?.generation }
       }
@@ -438,7 +477,10 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
           },
         },
       })
-      await atomicWriteJson(paths.settings, buildSettings(options.id))
+      await atomicWriteJson(
+        paths.settings,
+        buildSettings(options.id, state.generation, options.home),
+      )
 
       const claudeArgs = [
         executable("claude"),
@@ -458,7 +500,7 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
       if (bypass) claudeArgs.push("--dangerously-skip-permissions")
       else if (options.permissionMode) claudeArgs.push("--permission-mode", options.permissionMode)
       if (mode === "claude" && !shouldResume) {
-        claudeArgs.push("--worktree", options.worktreeName ?? options.id)
+        claudeArgs.push(`--worktree=${assertWorktreeName(options.worktreeName ?? options.id)}`)
       }
       claudeArgs.push("--dangerously-load-development-channels", "server:openclaude")
 
@@ -501,9 +543,12 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
     ...(options.home ? { home: options.home } : {}),
   })
   if (!snapshot) throw new Error(`Worker state disappeared after launch: ${options.id}`)
+  if (!prepared.generation || snapshot.generation !== prepared.generation) {
+    throw new Error(`Worker ${options.id} was stopped or replaced while it was starting`)
+  }
   if (!snapshot.online && !(await tmuxSessionExists(prepared.tmuxSession))) {
     const launchGeneration = prepared.generation
-    if (launchGeneration && snapshot.generation === launchGeneration) {
+    if (snapshot.generation === launchGeneration) {
       await withWorkerLock(
         options.id,
         async () => {
@@ -559,25 +604,75 @@ export function attachCommand(snapshot: Pick<WorkerState, "tmux_session">): stri
 }
 
 export async function doctor(): Promise<Record<string, unknown>> {
-  const checks: Record<string, unknown> = {}
-  for (const name of ["bun", "claude", "tmux", "git"]) {
-    checks[name] = Bun.which(name) ?? null
+  const executables: Record<string, string | null> = {}
+  const versions: Record<string, string> = {}
+  const issues: string[] = []
+  for (const name of ["bun", "claude", "tmux", "git", "opencode"]) {
+    executables[name] = Bun.which(name) ?? null
+    if (!executables[name]) issues.push(`Required executable not found on PATH: ${name}`)
   }
-  if (checks.claude) {
+
+  const versionArgs: Record<string, string[]> = {
+    bun: ["--version"],
+    claude: ["--version"],
+    tmux: ["-V"],
+    git: ["--version"],
+    opencode: ["--version"],
+  }
+  for (const [name, path] of Object.entries(executables)) {
+    if (!path) continue
     try {
-      checks.claude_version = (await run([String(checks.claude), "--version"])).stdout
-      const auth = JSON.parse((await run([String(checks.claude), "auth", "status"])).stdout) as Record<
+      versions[name] = (await run([path, ...(versionArgs[name] ?? ["--version"])])).stdout
+    } catch (error) {
+      issues.push(
+        `${name} version check failed: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+  }
+
+  const claude: Record<string, unknown> = {
+    supported: versions.claude ? isSupportedClaudeVersion(versions.claude) : false,
+  }
+  if (versions.claude && !claude.supported) {
+    issues.push(
+      `Claude Code >=${MINIMUM_CLAUDE_VERSION.join(".")} is required; found ${versions.claude}`,
+    )
+  }
+  if (executables.claude) {
+    try {
+      const auth = JSON.parse((await run([executables.claude, "auth", "status"])).stdout) as Record<
         string,
         unknown
       >
-      checks.claude_auth = {
+      claude.auth = {
         loggedIn: auth.loggedIn,
         authMethod: auth.authMethod,
         subscriptionType: auth.subscriptionType,
       }
+      if (auth.loggedIn !== true) issues.push("Claude Code is not authenticated")
     } catch (error) {
-      checks.claude_error = error instanceof Error ? error.message : String(error)
+      claude.auth_error = error instanceof Error ? error.message : String(error)
+      issues.push(`Claude authentication check failed: ${String(claude.auth_error)}`)
     }
   }
-  return checks
+
+  const root = runtimeRoot()
+  const runtime: Record<string, unknown> = { path: root, writable: false }
+  try {
+    await ensurePrivateDir(root)
+    await access(root, constants.R_OK | constants.W_OK)
+    runtime.writable = true
+  } catch (error) {
+    runtime.error = error instanceof Error ? error.message : String(error)
+    issues.push(`OpenClaude runtime is not readable and writable: ${root}`)
+  }
+
+  return {
+    ok: issues.length === 0,
+    executables,
+    versions,
+    claude,
+    runtime,
+    issues,
+  }
 }

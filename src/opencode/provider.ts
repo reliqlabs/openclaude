@@ -32,12 +32,17 @@ export interface PickerRuntime {
   sendMessage(
     workerId: string,
     text: string,
-    options?: { requestId?: string; home?: string; signal?: AbortSignal },
+    options?: {
+      requestId?: string
+      home?: string
+      signal?: AbortSignal
+      expectedGeneration?: string
+    },
   ): Promise<RequestRecord>
   getRequest(
     workerId: string,
     requestId: string,
-    options?: { home?: string; signal?: AbortSignal },
+    options?: { home?: string; signal?: AbortSignal; expectedGeneration?: string },
   ): Promise<RequestRecord>
   waitForRequest(
     workerId: string,
@@ -48,7 +53,9 @@ export interface PickerRuntime {
       home?: string
       signal?: AbortSignal
       onProgress?: (record: RequestRecord) => void
+      onBeforePoll?: () => void | Promise<void>
       onPoll?: (record: RequestRecord) => void | Promise<void>
+      expectedGeneration?: string
     },
   ): Promise<RequestRecord>
   writePickerCursor(
@@ -74,6 +81,8 @@ const defaultRuntime: PickerRuntime = {
   writePickerCursor,
   stopWorker,
 }
+
+const SUPPORTED_PICKER_AGENT = "build"
 
 export interface PickerBrokerOptions {
   directory: string
@@ -113,6 +122,8 @@ interface PickerTurn {
   latest: string
   bootstrap: string
 }
+
+type TranscriptRole = "system" | "developer" | "user" | "assistant"
 
 interface AdmittedTurn {
   workerId: string
@@ -233,12 +244,24 @@ function messageText(message: OpenAIMessage): { text: string; unsupported: strin
   return textContent(message.content)
 }
 
+function transcriptRole(role: unknown): TranscriptRole | undefined {
+  return role === "system" || role === "developer" || role === "user" || role === "assistant"
+    ? role
+    : undefined
+}
+
+function transcriptLabel(role: TranscriptRole): string {
+  if (role === "system") return "OpenCode system instruction"
+  if (role === "developer") return "OpenCode developer instruction"
+  return role === "user" ? "User" : "Assistant"
+}
+
 export function extractPickerTurn(messages: unknown): PickerTurn {
   if (!Array.isArray(messages) || !messages.length) {
     throw new PickerError("messages must be a non-empty array", 400, "invalid_messages")
   }
-  const parsed = messages.filter(
-    (message): message is OpenAIMessage => Boolean(message && typeof message === "object"),
+  const parsed = messages.filter((message): message is OpenAIMessage =>
+    Boolean(message && typeof message === "object"),
   )
   if (!parsed.length) {
     throw new PickerError("messages must contain objects", 400, "invalid_messages")
@@ -275,10 +298,11 @@ export function extractPickerTurn(messages: unknown): PickerTurn {
 
   const transcript: string[] = []
   for (const message of parsed) {
-    if (message.role !== "user" && message.role !== "assistant") continue
+    const role = transcriptRole(message.role)
+    if (!role) continue
     const content = messageText(message)
     const text = content.text.trim()
-    if (text) transcript.push(`${message.role === "user" ? "User" : "Assistant"}: ${text}`)
+    if (text) transcript.push(`${transcriptLabel(role)}: ${text}`)
   }
   const prior = transcript.join("\n\n")
   const bootstrap =
@@ -296,8 +320,8 @@ export function extractPickerTurn(messages: unknown): PickerTurn {
 
 function canonicalTranscript(messages: unknown, omitTrailingUsers = false): string {
   if (!Array.isArray(messages)) return ""
-  const parsed = messages.filter(
-    (message): message is OpenAIMessage => Boolean(message && typeof message === "object"),
+  const parsed = messages.filter((message): message is OpenAIMessage =>
+    Boolean(message && typeof message === "object"),
   )
   let end = parsed.length
   if (omitTrailingUsers) {
@@ -305,9 +329,10 @@ function canonicalTranscript(messages: unknown, omitTrailingUsers = false): stri
   }
   const transcript: string[] = []
   for (const message of parsed.slice(0, end)) {
-    if (message.role !== "user" && message.role !== "assistant") continue
+    const role = transcriptRole(message.role)
+    if (!role) continue
     const text = messageText(message).text.trim()
-    if (text) transcript.push(`${message.role === "user" ? "User" : "Assistant"}: ${text}`)
+    if (text) transcript.push(`${transcriptLabel(role)}: ${text}`)
   }
   return transcript.join("\n\n")
 }
@@ -382,9 +407,28 @@ function modelId(value: unknown, providerId: string, models: readonly PickerMode
 function requiredHeader(request: Request, name: string, maxLength = 512): string {
   const value = request.headers.get(name)?.trim() ?? ""
   if (!value || value.length > maxLength) {
-    throw new PickerError(`${name} is required and must be at most ${maxLength} characters`, 400, "invalid_session")
+    throw new PickerError(
+      `${name} is required and must be at most ${maxLength} characters`,
+      400,
+      "invalid_session",
+    )
   }
   return value
+}
+
+function pickerLane(request: Request): string {
+  const lane = request.headers.get("x-openclaude-agent")?.trim() || SUPPORTED_PICKER_AGENT
+  if (lane.length > 128) {
+    throw new PickerError("x-openclaude-agent must be at most 128 characters", 400, "invalid_agent")
+  }
+  if (lane.toLowerCase() !== SUPPORTED_PICKER_AGENT) {
+    throw new PickerError(
+      `OpenClaude picker mode supports only OpenCode's build agent because Claude runs with bypass permissions in the active checkout. Agent ${lane} may carry read-only or custom tool restrictions that cannot be enforced inside Claude Code. Use a non-OpenClaude model for that agent.`,
+      409,
+      "unsupported_agent",
+    )
+  }
+  return lane
 }
 
 function pickerAdmissionKey(
@@ -396,10 +440,7 @@ function pickerAdmissionKey(
 ): string {
   const model = modelId(body.model, providerId, models)
   const sessionId = requiredHeader(request, "x-openclaude-session-id")
-  const lane = request.headers.get("x-openclaude-agent")?.trim() || "primary"
-  if (lane.length > 128) {
-    throw new PickerError("x-openclaude-agent must be at most 128 characters", 400, "invalid_agent")
-  }
+  const lane = pickerLane(request)
   return pickerWorkerId(directory, sessionId, model, lane)
 }
 
@@ -442,7 +483,8 @@ function mappedError(error: unknown): PickerError {
     return new PickerError("OpenCode cancelled the provider request", 499, "cancelled")
   }
   const message = error instanceof Error ? error.message : String(error)
-  if (/aborted/i.test(message)) return new PickerError("OpenCode cancelled the provider request", 499, "cancelled")
+  if (/aborted/i.test(message))
+    return new PickerError("OpenCode cancelled the provider request", 499, "cancelled")
   if (/exited|offline|disappeared|stopped|starting/i.test(message)) {
     return new PickerError(message, 503, "worker_unavailable")
   }
@@ -475,11 +517,13 @@ async function existingRequest(
   requestId: string,
   home: string | undefined,
   signal: AbortSignal,
+  expectedGeneration: string,
 ): Promise<RequestRecord | undefined> {
   try {
     return await runtime.getRequest(workerId, requestId, {
       ...(home ? { home } : {}),
       signal,
+      expectedGeneration,
     })
   } catch (error) {
     if (error instanceof OpenClaudeHttpError && error.status === 404) return undefined
@@ -497,15 +541,17 @@ async function admitTurn(
   providerId: string,
   models: readonly PickerModel[],
   runtime: PickerRuntime,
+  ownWorker: (worker: WorkerSnapshot) => void | Promise<void>,
 ): Promise<AdmittedTurn> {
   if (body.n !== undefined && body.n !== 1) {
     throw new PickerError("picker mode supports exactly one completion", 400, "unsupported_n")
   }
-  if (
-    Array.isArray(body.modalities) &&
-    body.modalities.some((modality) => modality !== "text")
-  ) {
-    throw new PickerError("picker mode currently supports text output only", 400, "unsupported_modality")
+  if (Array.isArray(body.modalities) && body.modalities.some((modality) => modality !== "text")) {
+    throw new PickerError(
+      "picker mode currently supports text output only",
+      400,
+      "unsupported_modality",
+    )
   }
   const model = modelId(body.model, providerId, models)
   const sessionId = requiredHeader(request, "x-openclaude-session-id")
@@ -513,23 +559,17 @@ async function admitTurn(
   const fallbackKey = digest(JSON.stringify(body.messages), 48)
   const messageKey = request.headers.get("x-openclaude-message-id")?.trim() || fallbackKey
   if (messageKey.length > 512) {
-    throw new PickerError("x-openclaude-message-id must be at most 512 characters", 400, "invalid_message")
+    throw new PickerError(
+      "x-openclaude-message-id must be at most 512 characters",
+      400,
+      "invalid_message",
+    )
   }
-  const lane = request.headers.get("x-openclaude-agent")?.trim() || "primary"
-  if (lane.length > 128) {
-    throw new PickerError("x-openclaude-agent must be at most 128 characters", 400, "invalid_agent")
-  }
+  const lane = pickerLane(request)
   const transcript = canonicalTranscript(body.messages)
   const prefixHash = digest(canonicalTranscript(body.messages, true), 64)
   const workerId = pickerWorkerId(options.directory, sessionId, model, lane)
-  const requestId = pickerRequestId(
-    sessionId,
-    model,
-    messageKey,
-    turn.latest,
-    lane,
-    prefixHash,
-  )
+  const requestId = pickerRequestId(sessionId, model, messageKey, turn.latest, lane, prefixHash)
   const owner = {
     kind: "opencode_picker" as const,
     provider_id: providerId,
@@ -537,8 +577,11 @@ async function admitTurn(
     agent: lane,
     model,
   }
-  const launch = (mode: "resume" | "restart" | "fresh") =>
-    runtime.startWorker({
+  const launch = async (
+    mode: "resume" | "restart" | "fresh",
+    expectedPreviousGeneration: string | null,
+  ) => {
+    const launched = await runtime.startWorker({
       id: workerId,
       cwd: options.directory,
       worktreeMode: options.worktreeMode,
@@ -548,8 +591,12 @@ async function admitTurn(
       replace: mode !== "resume",
       acceptDevelopmentChannelRisk: options.acceptDevelopmentChannelRisk,
       owner,
+      expectedPreviousGeneration,
       ...(options.home ? { home: options.home } : {}),
     })
+    await ownWorker(launched)
+    return launched
+  }
 
   const initial = await runtime.workerSnapshot(workerId, options.home)
   if (initial) {
@@ -566,6 +613,7 @@ async function admitTurn(
         "worker_owner_mismatch",
       )
     }
+    await ownWorker(initial)
   }
   const needsReset = Boolean(
     initial &&
@@ -576,15 +624,22 @@ async function admitTurn(
   let worker = initial
   let startedFresh = false
   if (!worker?.online) {
-    worker = await launch(needsReset ? "fresh" : "resume")
+    worker = await launch(needsReset ? "fresh" : "resume", initial?.generation ?? null)
     startedFresh = needsReset
-    if (!worker.online && !needsReset) worker = await launch("restart")
+    if (!worker.online && !needsReset) worker = await launch("restart", worker.generation)
   }
   if (!worker.online) {
     throw new PickerError(`Claude worker ${workerId} did not come online`, 503, "worker_offline")
   }
 
-  let record = await existingRequest(runtime, workerId, requestId, options.home, request.signal)
+  let record = await existingRequest(
+    runtime,
+    workerId,
+    requestId,
+    options.home,
+    request.signal,
+    worker.generation,
+  )
   const recordExisted = Boolean(record)
   if (
     !record &&
@@ -598,7 +653,7 @@ async function admitTurn(
   }
   if (!record) {
     if (needsReset && !startedFresh) {
-      worker = await launch("fresh")
+      worker = await launch("fresh", worker.generation)
       startedFresh = true
     }
     const prompt = !initial || needsReset || startedFresh ? turn.bootstrap : turn.latest
@@ -607,6 +662,7 @@ async function admitTurn(
         requestId,
         ...(options.home ? { home: options.home } : {}),
         signal: request.signal,
+        expectedGeneration: worker.generation,
       })
     } catch (error) {
       if (error instanceof OpenClaudeHttpError && error.status === 409) {
@@ -614,7 +670,14 @@ async function admitTurn(
         // its record a moment to appear. A different busy request must not be
         // reset or stopped by this competing caller.
         for (let attempt = 0; attempt < 20 && !record; attempt++) {
-          record = await existingRequest(runtime, workerId, requestId, options.home, request.signal)
+          record = await existingRequest(
+            runtime,
+            workerId,
+            requestId,
+            options.home,
+            request.signal,
+            worker.generation,
+          )
           if (!record) await Bun.sleep(25)
         }
         if (!record) {
@@ -716,6 +779,7 @@ async function finishTurn(
           timeoutMs: options.waitSeconds * 1_000,
           ...(options.home ? { home: options.home } : {}),
           signal,
+          expectedGeneration: turn.generation,
         })
     if (!terminal(record)) {
       throw new PickerError(
@@ -895,9 +959,7 @@ function streamingResponse(
             object: "chat.completion.chunk",
             created: createdAt(completion.record),
             model: turn.model,
-            choices: [
-              { index: 0, delta: { content: completion.text }, finish_reason: null },
-            ],
+            choices: [{ index: 0, delta: { content: completion.text }, finish_reason: null }],
           })
           enqueue({
             id: `chatcmpl-${turn.requestId}`,
@@ -967,7 +1029,10 @@ export function pickerProviderConfig(
           reasoning: false,
           attachment: false,
           temperature: false,
-          limit: { context: 1_000_000, output: 64_000 },
+          // Claude Code model aliases may resolve to different concrete models
+          // and entitlements. Advertise the conservative generally available
+          // window; Claude itself remains authoritative for the live session.
+          limit: { context: 200_000, output: 64_000 },
         },
       ]),
     ),
@@ -982,8 +1047,18 @@ export function createPickerBroker(options: PickerBrokerOptions): PickerBroker {
   const runtime = options.runtime ?? defaultRuntime
   const admissions = createAdmissionPool()
   const completions = createCompletionPool(options, runtime)
+  const ownedWorkers = new Map<string, string>()
+  const inflightAdmissions = new Set<Promise<AdmittedTurn>>()
   const token = randomUUID().replaceAll("-", "") + randomUUID().replaceAll("-", "")
   let closed = false
+
+  const ownWorker = async (worker: WorkerSnapshot): Promise<void> => {
+    if (closed) {
+      await runtime.stopWorker(worker.id, options.home, worker.generation)
+      throw new PickerError("OpenClaude picker broker is shutting down", 503, "broker_closed")
+    }
+    ownedWorkers.set(worker.id, worker.generation)
+  }
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -992,6 +1067,11 @@ export function createPickerBroker(options: PickerBrokerOptions): PickerBroker {
     async fetch(request) {
       if (!authorized(request, token)) {
         return openAIError(new PickerError("unauthorized", 401, "unauthorized"))
+      }
+      if (closed) {
+        return openAIError(
+          new PickerError("OpenClaude picker broker is shutting down", 503, "broker_closed"),
+        )
       }
       const url = new URL(request.url)
       if (request.method === "GET" && url.pathname === "/v1/health") {
@@ -1013,9 +1093,16 @@ export function createPickerBroker(options: PickerBrokerOptions): PickerBroker {
       try {
         const body = await parseBody(request)
         const key = pickerAdmissionKey(request, body, options.directory, providerId, models)
-        const turn = await admissions.run(key, () =>
-          admitTurn(request, body, options, providerId, models, runtime),
+        const admission = admissions.run(key, () =>
+          admitTurn(request, body, options, providerId, models, runtime, ownWorker),
         )
+        inflightAdmissions.add(admission)
+        let turn: AdmittedTurn
+        try {
+          turn = await admission
+        } finally {
+          inflightAdmissions.delete(admission)
+        }
         const lease = completions.acquire(turn)
         if (body.stream === true) {
           return streamingResponse(turn, lease, request.signal)
@@ -1044,8 +1131,15 @@ export function createPickerBroker(options: PickerBrokerOptions): PickerBroker {
     async close() {
       if (closed) return
       closed = true
-      await completions.close()
       await server.stop(true)
+      await Promise.allSettled([...inflightAdmissions])
+      await completions.close()
+      await Promise.allSettled(
+        [...ownedWorkers].map(([id, generation]) =>
+          runtime.stopWorker(id, options.home, generation),
+        ),
+      )
+      ownedWorkers.clear()
     },
   }
 }

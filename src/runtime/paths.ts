@@ -28,6 +28,24 @@ export function assertRequestId(id: string): string {
   return id
 }
 
+export function assertWorktreeName(name: string): string {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(name)) {
+    throw new Error(
+      "Worktree name must be 1-64 characters and contain only letters, numbers, dot, underscore, or dash",
+    )
+  }
+  return name
+}
+
+export function assertGitRef(ref: string): string {
+  if (!ref || ref.startsWith("-") || /[\0\r\n]/.test(ref)) {
+    throw new Error(
+      "Base ref must be a non-empty Git revision and may not begin with '-' or contain control characters",
+    )
+  }
+  return ref
+}
+
 export function workerDir(id: string, home?: string): string {
   return join(runtimeRoot(home), "workers", assertWorkerId(id))
 }

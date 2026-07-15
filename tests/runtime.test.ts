@@ -2,13 +2,26 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { eventFromHook, appendHookEvent } from "../src/runtime/events.js"
-import { assertRequestId, atomicWriteJson, readJson, workerPaths } from "../src/runtime/paths.js"
+import { getRequest, OpenClaudeWorkerChangedError, sendMessage } from "../src/client.js"
+import {
+  assertExpectedPreviousGeneration,
+  assertResumeCompatible,
+  isSupportedClaudeVersion,
+  stopWorker,
+} from "../src/manager.js"
+import { appendHookEvent, eventFromHook } from "../src/runtime/events.js"
+import { withWorkerLock } from "../src/runtime/lock.js"
+import {
+  assertGitRef,
+  assertRequestId,
+  assertWorktreeName,
+  atomicWriteJson,
+  readJson,
+  workerPaths,
+} from "../src/runtime/paths.js"
 import { readRecentEvents } from "../src/runtime/state.js"
 import { mergeClaudeStatus } from "../src/runtime/status.js"
-import { assertResumeCompatible, isSupportedClaudeVersion, stopWorker } from "../src/manager.js"
-import { withWorkerLock } from "../src/runtime/lock.js"
-import { PROTOCOL_VERSION, type WorkerState } from "../src/types.js"
+import { PROTOCOL_VERSION, type RequestRecord, type WorkerState } from "../src/types.js"
 
 const cleanup: string[] = []
 afterEach(async () => {
@@ -34,6 +47,14 @@ describe("private runtime state", () => {
   test("rejects request ids that could escape the private request directory", () => {
     expect(() => assertRequestId("../../outside")).toThrow()
     expect(assertRequestId("req_01-safe.value")).toBe("req_01-safe.value")
+  })
+
+  test("rejects worktree names and Git refs that could become CLI flags", () => {
+    expect(assertWorktreeName("feature-safe_1.2")).toBe("feature-safe_1.2")
+    expect(() => assertWorktreeName("--dangerously-skip-permissions")).toThrow()
+    expect(() => assertWorktreeName("../escape")).toThrow()
+    expect(assertGitRef("HEAD~2")).toBe("HEAD~2")
+    expect(() => assertGitRef("--help")).toThrow()
   })
 
   test("redacts secrets and bounds tool input previews", async () => {
@@ -71,20 +92,84 @@ describe("private runtime state", () => {
   })
 
   test("preserves the last official rate limit sample across a resumed idle session", () => {
-    const first = mergeClaudeStatus(undefined, {
-      session_id: "session-a",
-      model: { id: "claude" },
-      rate_limits: {
-        five_hour: { used_percentage: 101, resets_at: 2_000_000_000 },
-        seven_day: { used_percentage: 42, resets_at: 2_100_000_000 },
+    const first = mergeClaudeStatus(
+      undefined,
+      {
+        session_id: "session-a",
+        model: { id: "claude" },
+        rate_limits: {
+          five_hour: { used_percentage: 101, resets_at: 2_000_000_000 },
+          seven_day: { used_percentage: 42, resets_at: 2_100_000_000 },
+        },
       },
-    }, "2026-01-01T00:00:00.000Z")
-    const resumed = mergeClaudeStatus(first, { session_id: "session-a", model: { id: "claude" } }, "2026-01-01T00:05:00.000Z")
+      "2026-01-01T00:00:00.000Z",
+    )
+    const resumed = mergeClaudeStatus(
+      first,
+      { session_id: "session-a", model: { id: "claude" } },
+      "2026-01-01T00:05:00.000Z",
+    )
     expect(resumed.rate_limits).toEqual(first.rate_limits)
     expect(resumed.rate_limits_captured_at).toBe("2026-01-01T00:00:00.000Z")
     expect(resumed.captured_at).toBe("2026-01-01T00:05:00.000Z")
     const fresh = mergeClaudeStatus(first, { session_id: "session-b" }, "2026-01-01T00:05:00.000Z")
     expect(fresh.rate_limits).toBeUndefined()
+  })
+
+  test("fences stale hooks and blocks tools after a terminal reply", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-hook-fence-"))
+    cleanup.push(home)
+    const now = new Date().toISOString()
+    const state: WorkerState = {
+      protocol_version: PROTOCOL_VERSION,
+      generation: "current-generation",
+      id: "hook-fence",
+      phase: "finishing",
+      session_id: crypto.randomUUID(),
+      tmux_session: "hook-fence",
+      cwd: home,
+      original_cwd: home,
+      worktree: { mode: "current" },
+      created_at: now,
+      updated_at: now,
+      active_request_id: "request-a",
+      pending_permissions: [],
+    }
+    await atomicWriteJson(workerPaths(state.id, home).state, state)
+
+    const invoke = async (generation: string, toolName = "Bash") => {
+      const child = Bun.spawn(
+        [Bun.which("bun") ?? "bun", join(import.meta.dir, "..", "src", "hook.ts")],
+        {
+          env: {
+            ...process.env,
+            OPENCLAUDE_HOME: home,
+            OPENCLAUDE_WORKER_ID: state.id,
+            OPENCLAUDE_GENERATION: generation,
+          },
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      )
+      child.stdin.write(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: toolName }))
+      child.stdin.end()
+      const [stdout, exitCode] = await Promise.all([
+        new Response(child.stdout).text(),
+        child.exited,
+      ])
+      expect(exitCode).toBe(0)
+      return stdout
+    }
+
+    expect(await invoke("stale-generation")).toBe("")
+    expect(await readRecentEvents(state.id, home)).toHaveLength(0)
+    expect(await invoke(state.generation)).toContain('"permissionDecision":"deny"')
+    expect(await invoke(state.generation, "mcp__project__openclaude__reply")).toContain(
+      '"permissionDecision":"deny"',
+    )
+    expect(await invoke(state.generation, "mcp__openclaude__reply")).toBe("")
+    expect(await readRecentEvents(state.id, home)).toHaveLength(3)
   })
 
   test("serializes worker mutations across concurrent callers", async () => {
@@ -162,9 +247,84 @@ describe("private runtime state", () => {
     await atomicWriteJson(workerPaths(state.id, home).state, state)
 
     expect(await stopWorker(state.id, home, "old-generation")).toBeUndefined()
+    expect(await readJson<WorkerState>(workerPaths(state.id, home).state)).toMatchObject({
+      generation: "new-generation",
+      phase: "idle",
+    })
+  })
+
+  test("atomically fences named-worker starts against a changed prior generation", () => {
+    const previous = {
+      generation: "current-generation",
+    } as WorkerState
+    expect(() =>
+      assertExpectedPreviousGeneration(previous, {
+        id: "scoped-worker",
+        expectedPreviousGeneration: null,
+      }),
+    ).toThrow("changed before this start operation acquired its lifecycle lock")
+    expect(() =>
+      assertExpectedPreviousGeneration(previous, {
+        id: "scoped-worker",
+        expectedPreviousGeneration: "stale-generation",
+      }),
+    ).toThrow("changed before this start operation acquired its lifecycle lock")
+    expect(() =>
+      assertExpectedPreviousGeneration(previous, {
+        id: "scoped-worker",
+        expectedPreviousGeneration: previous.generation,
+      }),
+    ).not.toThrow()
+    expect(() =>
+      assertExpectedPreviousGeneration(undefined, {
+        id: "scoped-worker",
+        expectedPreviousGeneration: null,
+      }),
+    ).not.toThrow()
+  })
+
+  test("does not fall back to request files after a worker generation changes", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-client-fence-"))
+    cleanup.push(home)
+    const now = new Date().toISOString()
+    const state: WorkerState = {
+      protocol_version: PROTOCOL_VERSION,
+      generation: "replacement-generation",
+      id: "client-fence",
+      phase: "offline",
+      session_id: crypto.randomUUID(),
+      tmux_session: "client-fence",
+      cwd: home,
+      original_cwd: home,
+      worktree: { mode: "current" },
+      created_at: now,
+      updated_at: now,
+      pending_permissions: [],
+    }
+    const record: RequestRecord = {
+      protocol_version: PROTOCOL_VERSION,
+      id: "request-from-replacement",
+      text: "private replacement request",
+      phase: "completed",
+      created_at: now,
+      updated_at: now,
+      replies: [],
+    }
+    await atomicWriteJson(workerPaths(state.id, home).state, state)
+    await atomicWriteJson(join(workerPaths(state.id, home).requests, `${record.id}.json`), record)
+
+    await expect(
+      getRequest(state.id, record.id, { home, expectedGeneration: "old-generation" }),
+    ).rejects.toBeInstanceOf(OpenClaudeWorkerChangedError)
+    await expect(
+      sendMessage(state.id, "do not send", { home, expectedGeneration: "old-generation" }),
+    ).rejects.toBeInstanceOf(OpenClaudeWorkerChangedError)
     expect(
-      await readJson<WorkerState>(workerPaths(state.id, home).state),
-    ).toMatchObject({ generation: "new-generation", phase: "idle" })
+      await getRequest(state.id, record.id, {
+        home,
+        expectedGeneration: state.generation,
+      }),
+    ).toEqual(record)
   })
 
   test("refuses to resume a worker in a different cwd or worktree mode", async () => {
@@ -186,10 +346,12 @@ describe("private runtime state", () => {
       updated_at: now,
       pending_permissions: [],
     }
-    await expect(assertResumeCompatible(previous, { id: previous.id, cwd })).resolves.toBeUndefined()
     await expect(
-      assertResumeCompatible(previous, { id: previous.id, cwd: other }),
-    ).rejects.toThrow("different launch context")
+      assertResumeCompatible(previous, { id: previous.id, cwd }),
+    ).resolves.toBeUndefined()
+    await expect(assertResumeCompatible(previous, { id: previous.id, cwd: other })).rejects.toThrow(
+      "different launch context",
+    )
     await expect(
       assertResumeCompatible(previous, {
         id: previous.id,

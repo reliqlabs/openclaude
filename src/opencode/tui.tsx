@@ -3,7 +3,8 @@ import type { TuiPlugin, TuiPluginModule } from "@opencode-ai/plugin/tui"
 import { createSignal } from "solid-js"
 import { listWorkerSnapshots } from "../runtime/state.js"
 import type { WorkerSnapshot } from "../types.js"
-import { selectWorkerForDirectory } from "./worker-selection.js"
+import { filterProjectWorkers } from "./project-workers.js"
+import { selectFreshestRateLimits, selectWorkerForDirectory } from "./worker-selection.js"
 
 function percent(value: number | undefined): string {
   return value === undefined ? "—" : `${Math.round(value)}%`
@@ -12,10 +13,13 @@ function percent(value: number | undefined): string {
 const tui: TuiPlugin = async (api, rawOptions) => {
   const home = typeof rawOptions?.home === "string" ? rawOptions.home : undefined
   const [workers, setWorkers] = createSignal<WorkerSnapshot[]>([])
+  const [accountWorkers, setAccountWorkers] = createSignal<WorkerSnapshot[]>([])
 
   const refresh = async () => {
     try {
-      setWorkers(await listWorkerSnapshots(home))
+      const all = await listWorkerSnapshots(home)
+      setAccountWorkers(all)
+      setWorkers(await filterProjectWorkers(api.state.path.directory, all))
     } catch {
       // A status widget should never destabilize the host TUI.
     }
@@ -26,6 +30,7 @@ const tui: TuiPlugin = async (api, rawOptions) => {
 
   const currentWorker = (sessionId?: string) =>
     selectWorkerForDirectory(workers(), api.state.path.directory, sessionId)
+  const currentLimits = () => selectFreshestRateLimits(accountWorkers())
 
   api.slots.register({
     order: 50,
@@ -33,8 +38,9 @@ const tui: TuiPlugin = async (api, rawOptions) => {
       session_prompt_right(ctx, props) {
         const worker = currentWorker(props.session_id)
         if (!worker) return <text fg={ctx.theme.current.textMuted}>Claude ○</text>
-        const five = worker.status?.rate_limits?.five_hour?.used_percentage
-        const week = worker.status?.rate_limits?.seven_day?.used_percentage
+        const limits = currentLimits()
+        const five = limits?.rate_limits?.five_hour?.used_percentage
+        const week = limits?.rate_limits?.seven_day?.used_percentage
         const phase = worker.online ? worker.phase : "offline"
         const color =
           phase === "error" || phase === "offline"
@@ -53,22 +59,30 @@ const tui: TuiPlugin = async (api, rawOptions) => {
         const worker = currentWorker(props.session_id)
         if (!worker) return null
         const status = worker.status
-        const five = status?.rate_limits?.five_hour
-        const week = status?.rate_limits?.seven_day
+        const limits = currentLimits()
+        const five = limits?.rate_limits?.five_hour
+        const week = limits?.rate_limits?.seven_day
         const cwd = status?.worktree?.path ?? status?.cwd ?? worker.cwd
         const reset = (epoch: number | undefined) =>
-          epoch ? new Date(epoch * 1_000).toLocaleTimeString() : "—"
-        const limitAge = status?.rate_limits_captured_at
-          ? Math.max(0, Math.round((Date.now() - Date.parse(status.rate_limits_captured_at)) / 60_000))
+          epoch ? new Date(epoch * 1_000).toLocaleString() : "—"
+        const limitCapturedAt = limits?.rate_limits_captured_at ?? limits?.captured_at
+        const limitAge = limitCapturedAt
+          ? Math.max(0, Math.round((Date.now() - Date.parse(limitCapturedAt)) / 60_000))
           : undefined
         return (
           <box flexDirection="column" marginTop={1}>
             <text fg={ctx.theme.current.textMuted}>Claude worker</text>
-            <text>{worker.id} · {worker.online ? worker.phase : "offline"}</text>
-            <text fg={ctx.theme.current.textMuted}>5h {percent(five?.used_percentage)} used · reset {reset(five?.resets_at)}</text>
-            <text fg={ctx.theme.current.textMuted}>7d {percent(week?.used_percentage)} used · reset {reset(week?.resets_at)}</text>
+            <text>
+              {worker.id} · {worker.online ? worker.phase : "offline"}
+            </text>
+            <text fg={ctx.theme.current.textMuted}>
+              5h {percent(five?.used_percentage)} used · reset {reset(five?.resets_at)}
+            </text>
+            <text fg={ctx.theme.current.textMuted}>
+              7d {percent(week?.used_percentage)} used · reset {reset(week?.resets_at)}
+            </text>
             {limitAge !== undefined ? (
-              <text fg={ctx.theme.current.textMuted}>limit data {limitAge}m old</text>
+              <text fg={ctx.theme.current.textMuted}>account limit data {limitAge}m old</text>
             ) : null}
             <text fg={ctx.theme.current.textMuted}>{cwd}</text>
             {worker.pending_permissions.length ? (

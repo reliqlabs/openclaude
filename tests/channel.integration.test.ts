@@ -5,10 +5,15 @@ import { join } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { z } from "zod"
-import { PROTOCOL_VERSION, type WorkerState } from "../src/types.js"
 import { appendHookEvent, eventFromHook } from "../src/runtime/events.js"
-import { atomicWriteJson, ensurePrivateDir, workerPaths, writePrivateText } from "../src/runtime/paths.js"
+import {
+  atomicWriteJson,
+  ensurePrivateDir,
+  workerPaths,
+  writePrivateText,
+} from "../src/runtime/paths.js"
 import { readRequest, readWorkerState } from "../src/runtime/state.js"
+import { PROTOCOL_VERSION, type WorkerState } from "../src/types.js"
 
 const cleanup: string[] = []
 const clients: Client[] = []
@@ -53,7 +58,9 @@ describe("Claude Channel bridge", () => {
     await writePrivateText(paths.token, "test-token\n")
 
     const env = Object.fromEntries(
-      Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
+      Object.entries(process.env).filter(
+        (entry): entry is [string, string] => entry[1] !== undefined,
+      ),
     )
     const transport = new StdioClientTransport({
       command: Bun.which("bun") ?? "bun",
@@ -183,17 +190,21 @@ describe("Claude Channel bridge", () => {
       }),
     ])
     expect(parallelReplies.some((result) => result.isError !== true)).toBe(true)
-    const completedResponse = await fetch(`${endpoint}/v1/messages/${request.id}`, { headers })
-    const completed = (await completedResponse.json()) as {
+    const proposedResponse = await fetch(`${endpoint}/v1/messages/${request.id}`, { headers })
+    const proposed = (await proposedResponse.json()) as {
       phase: string
       replies: Array<{ kind: string; text: string }>
     }
-    expect(completed.phase).toBe("completed")
+    expect(proposed.phase).toBe("finishing")
     expect(
-      completed.replies.some(
+      proposed.replies.some(
         (reply) => reply.kind === "final" && reply.text === "Project inspected.",
       ),
     ).toBe(true)
+    expect(await readWorkerState(id, home)).toMatchObject({
+      phase: "finishing",
+      active_request_id: request.id,
+    })
 
     await client.notification({
       method: "notifications/claude/channel/permission_request",
@@ -207,19 +218,47 @@ describe("Claude Channel bridge", () => {
     await Bun.sleep(50)
     expect((await readWorkerState(id, home))?.pending_permissions).toHaveLength(0)
 
-    const limited = await fetch(`${endpoint}/v1/messages`, {
+    const premature = await fetch(`${endpoint}/v1/messages`, {
       method: "POST",
       headers,
       body: JSON.stringify({ text: "This turn will hit a limit" }),
     })
-    const limitedRequest = (await limited.json()) as { id: string }
+    expect(premature.status).toBe(409)
     await appendHookEvent(
       id,
       eventFromHook({
         hook_event_name: "Stop",
         session_id: state.session_id,
         prompt_id: "prompt-a",
-        last_assistant_message: "This belongs to the previous turn.",
+        last_assistant_message: "This belongs to the completed turn.",
+      }),
+      home,
+    )
+    await eventually(async () => {
+      const latest = await readWorkerState(id, home)
+      return latest?.phase === "idle" && !latest.active_request_id ? latest : undefined
+    })
+    const completedResponse = await fetch(`${endpoint}/v1/messages/${request.id}`, { headers })
+    expect((await completedResponse.json()) as { phase: string }).toMatchObject({
+      phase: "completed",
+    })
+
+    const limited = await fetch(`${endpoint}/v1/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ text: "This turn will hit a limit" }),
+    })
+    expect(limited.status).toBe(202)
+    const limitedRequest = (await limited.json()) as { id: string }
+    // A duplicate terminal hook from the prior prompt must not complete the
+    // newly admitted turn.
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "Stop",
+        session_id: state.session_id,
+        prompt_id: "prompt-a",
+        last_assistant_message: "This duplicate belongs to the previous turn.",
       }),
       home,
     )
@@ -271,7 +310,9 @@ describe("Claude Channel bridge", () => {
     })
     expect(missingReply).toMatchObject({
       phase: "failed",
-      replies: [{ kind: "error", text: expect.stringContaining("without sending a Channel reply") }],
+      replies: [
+        { kind: "error", text: expect.stringContaining("without sending a Channel reply") },
+      ],
     })
     expect((await readFile(paths.token, "utf8")).trim()).toBe("test-token")
 
@@ -313,7 +354,9 @@ describe("Claude Channel bridge", () => {
     await atomicWriteJson(paths.state, state)
     await writePrivateText(paths.token, "close-token\n")
     const env = Object.fromEntries(
-      Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
+      Object.entries(process.env).filter(
+        (entry): entry is [string, string] => entry[1] !== undefined,
+      ),
     )
     const client = new Client({ name: "openclaude-close-test", version: "1.0.0" })
     clients.push(client)
@@ -353,5 +396,100 @@ describe("Claude Channel bridge", () => {
       return latest?.phase === "offline" && !latest.port ? latest : undefined
     })
     expect(offline.active_request_id).toBeUndefined()
+  })
+
+  test("reconciles a correlated Stop before transport-close cleanup", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-stop-close-test-"))
+    cleanup.push(home)
+    const id = "stop-then-close"
+    const paths = workerPaths(id, home)
+    await ensurePrivateDir(paths.requests)
+    const now = new Date().toISOString()
+    const state: WorkerState = {
+      protocol_version: PROTOCOL_VERSION,
+      generation: crypto.randomUUID(),
+      id,
+      phase: "starting",
+      session_id: crypto.randomUUID(),
+      tmux_session: "test-stop-close",
+      cwd: home,
+      original_cwd: home,
+      worktree: { mode: "current" },
+      created_at: now,
+      updated_at: now,
+      pending_permissions: [],
+    }
+    await atomicWriteJson(paths.state, state)
+    await writePrivateText(paths.token, "stop-close-token\n")
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(
+        (entry): entry is [string, string] => entry[1] !== undefined,
+      ),
+    )
+    const client = new Client({ name: "openclaude-stop-close-test", version: "1.0.0" })
+    clients.push(client)
+    await client.connect(
+      new StdioClientTransport({
+        command: Bun.which("bun") ?? "bun",
+        args: [join(import.meta.dir, "..", "src", "channel.ts")],
+        env: {
+          ...env,
+          OPENCLAUDE_HOME: home,
+          OPENCLAUDE_WORKER_ID: id,
+          OPENCLAUDE_GENERATION: state.generation,
+          OPENCLAUDE_PERMISSION_RELAY: "0",
+        },
+        stderr: "pipe",
+      }),
+    )
+    const online = await eventually(async () => {
+      const latest = await readWorkerState(id, home)
+      return latest?.port ? latest : undefined
+    })
+    const response = await fetch(`http://127.0.0.1:${online.port}/v1/messages`, {
+      method: "POST",
+      headers: { authorization: "Bearer stop-close-token", "content-type": "application/json" },
+      body: JSON.stringify({ text: "Finish immediately before transport close" }),
+    })
+    const request = (await response.json()) as { id: string }
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "PreToolUse",
+        session_id: state.session_id,
+        prompt_id: "prompt-stop-close",
+        tool_name: "mcp__openclaude__reply",
+      }),
+      home,
+    )
+    await client.callTool({
+      name: "reply",
+      arguments: { request_id: request.id, kind: "final", text: "Finished safely." },
+    })
+    expect(await readRequest(id, request.id, home)).toMatchObject({ phase: "finishing" })
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "Stop",
+        session_id: state.session_id,
+        prompt_id: "prompt-stop-close",
+        last_assistant_message: "Finished safely.",
+      }),
+      home,
+    )
+    await client.close()
+
+    const completed = await eventually(async () => {
+      const record = await readRequest(id, request.id, home)
+      return record?.phase === "completed" ? record : undefined
+    })
+    expect(completed.replies).toContainEqual(
+      expect.objectContaining({ kind: "final", text: "Finished safely." }),
+    )
+    const offline = await eventually(async () => {
+      const latest = await readWorkerState(id, home)
+      return latest?.phase === "offline" && !latest.active_request_id ? latest : undefined
+    })
+    expect(offline.error).toBeUndefined()
   })
 })

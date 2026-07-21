@@ -83,16 +83,16 @@ export function hasOmpPickerFlag(argv: readonly string[]): boolean {
 /**
  * OpenClaude extension for Oh-My-Pi. Worker tools, the /claude command, and
  * status surfaces register unconditionally; picker mode is opt-in because it
- * grants standing consent to Claude's development-Channel warning and to
- * bypass permissions when omp grants mutation-capable main tools (a model
- * provider cannot pause for Claude's native permission UI). Reduced lanes use
- * plan mode and exact tool lists. Mirrors the OpenCode plugin's gating.
+ * grants standing consent to Claude's development-Channel warning. Ordinary
+ * provider workers run in manual mode with an explicitly empty Claude-native
+ * tool set and capture exact host-tool calls for omp to approve and execute.
+ * The advisor remains a separate read-only plan-mode path.
  */
 const extension = (pi: PiExtensionAPI): void => {
   const config = configFromEnv(Bun.env)
   pi.registerFlag("openclaude-picker", {
     description:
-      "Expose openclaude/{sonnet,opus,fable} as models; mutation-capable main grants run Claude with --dangerously-skip-permissions in the current checkout over the research-preview Channel",
+      "Expose openclaude/{sonnet,opus,fable} as models; Claude captures exact host-tool calls for omp to approve and execute over the research-preview Channel",
     type: "boolean",
     default: false,
   })
@@ -120,13 +120,11 @@ const extension = (pi: PiExtensionAPI): void => {
   const pickerRequested = config.picker || flagPassed
   if (!pickerRequested) return
 
-  // Enabling picker mode is the single opt-in. Its two preconditions are not
-  // independent choices: a model provider's streamSimple has no UI handle to
-  // relay Claude's permission prompts (so mutation-capable grants need bypass), and
-  // they auto-start with no terminal to answer the research-preview Channel
-  // warning (so the development-channel risk must be accepted). Both are
-  // hard-set for picker workers in createOmpPickerProvider and never leak to the
-  // worker tools, which keep their own permission mode.
+  // Enabling picker mode is the single opt-in for unattended acceptance of the
+  // research-preview Channel warning. Generic provider workers cannot invoke
+  // Claude-native tools: they run in manual mode with an explicit empty tool
+  // set and return exact calls to omp's own validation/approval/execution loop.
+  // The named-worker tools keep their independent permission mode.
   const provider = createOmpPickerProvider({
     defaultDirectory: process.cwd(),
     waitSeconds: config.pickerWaitSeconds,
@@ -139,12 +137,12 @@ const extension = (pi: PiExtensionAPI): void => {
     if (noticed || !ctx.hasUI) return
     noticed = true
     ctx.ui.notify(
-      "OpenClaude picker is on: mutation-capable main grants run the real Claude Code CLI with --dangerously-skip-permissions in this checkout over Anthropic's research-preview Channel; reduced/no-tools/advisor grants are restricted. The claude_* worker tools are unaffected.",
+      "OpenClaude picker is on: the real Claude Code CLI runs capture-only with native tools disabled, while omp approves and executes every offered host tool over Anthropic's research-preview Channel. The advisor stays read-only, and the claude_* named-worker tools keep their own permission mode.",
       "warning",
     )
   })
   // Return the close promise so the host awaits it under its session_shutdown
-  // budget; a discarded promise would let omp exit while owned bypass workers
+  // budget; a discarded promise would let omp exit while owned provider workers
   // are still being generation-fenced and stopped.
   pi.on("session_shutdown", () => provider.close())
 }

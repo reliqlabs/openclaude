@@ -1,6 +1,6 @@
 # Configuration
 
-OpenClaude can expose named-worker tools, model-picker entries, or both. Named workers preserve Claude conversations and can relay normal Claude permissions. OpenCode picker entries require Claude permissions bypass; omp picker entries use bypass only for mutation-capable grants and constrain reduced grants in `plan` mode.
+OpenClaude can expose named-worker tools, model-picker entries, or both. Named workers preserve Claude conversations and can relay normal Claude permissions. OpenCode picker entries let Claude Code run its native tools and therefore require permissions bypass. Ordinary omp picker entries disable Claude-native tools and capture exact host-tool requests for omp to approve and execute.
 
 ## Install layout
 
@@ -19,7 +19,7 @@ Put option tuples only in the server configuration. Keep the TUI package entry a
 
 The package name and repository in project metadata are intended release identifiers. Confirm that the npm package and GitHub repository are controlled by the maintainers before relying on a registry installation.
 
-## Plugin options
+## OpenCode plugin options
 
 Unknown keys and invalid values stop plugin initialization instead of being ignored.
 
@@ -114,14 +114,15 @@ omp has no per-plugin options tuple, so configuration comes from the environment
 
 Differences from the OpenCode plugin:
 
-- The four worker tools are identical, but omp's own tool-approval flow gates each call; risky launches (bypass, replace, external paths, development-Channel consent) additionally require an interactive confirmation dialog. Without an interactive surface (print, RPC, subagents) those launches fail and relayed Claude permissions are denied.
-- Picker mode registers the provider in-process via omp's `registerProvider` with a custom stream handler; there is no loopback HTTP broker in omp mode. Progress replies stream as thinking output.
-- Picker mode is a single opt-in: `OPENCLAUDE_PICKER=1` (or `--openclaude-picker`) registers the provider. Main picker workers use `--dangerously-skip-permissions` only when omp grants mutation-capable tools; reduced grants use `plan`. All accept the research-preview Channel warning because provider workers auto-start unattended. This never changes the worker tools' permission mode. omp shows a one-time notice on the first session. On a plain `omp` with no picker setting, the `openclaude` models do not appear (the worker tools still do); this is by design.
-- OpenClaude forwards rendered AGENTS, always-applied generic-rule, custom-system, and WATCHDOG text into picker/advisor prompts while filtering omp's rendered harness and tool-loop boilerplate. Domain-rule and skill descriptions containing `rule://` or `skill://` are reference-only because Claude cannot resolve omp's internal URLs; use AGENTS, an always-applied rule, or custom system text when the full instruction must be enforceable.
-- For ordinary turns, supported omp grants map exactly to Claude built-ins (`read`/`grep`/`glob`/`bash`/`edit`/`write`/`web_search` → `Read`/`Grep`/`Glob`/`Bash`/`Edit`/`Write`/`WebSearch`). Missing/empty and read-only grants use `plan`; only a grant containing `Bash`, `Edit`, or `Write` uses bypass. Changing grants generation-fences the prior main worker. Unmapped omp tools are unavailable rather than broadened.
-- OMP one-shot `:side:` requests and `toolChoice: "none"` use a separate `plan` lane with `--tools ""`. All provider-owned lanes use strict MCP configuration, empty user/project/local setting sources, and disabled auto memory. One-shot generations stop after their reply and reuse one serialized state slot per parent conversation, bounding runtime metadata. `toolChoice: "any"`, `"required"`, and named-tool choices fail with `unsupported_tool_choice` instead of silently returning text.
+- The four worker tools are identical and register as essential, keeping them in omp's direct provider catalog rather than behind tool discovery. omp's own approval flow gates each call; risky named-worker launches (bypass, replace, external paths, development-Channel consent) additionally require an interactive confirmation dialog. Without an interactive surface (print, RPC, subagents) those launches fail and relayed Claude permissions are denied.
+- Picker mode registers the provider in-process via omp's `registerProvider` with a custom stream handler; there is no loopback HTTP broker in omp mode. Progress replies stream as thinking output, final replies as text, and captured calls as omp tool-call events.
+- Picker mode is a single opt-in: `OPENCLAUDE_PICKER=1` (or `--openclaude-picker`) registers the provider. Ordinary provider workers run in `manual` permission mode with `--tools ""`; Claude-native tools cannot bypass omp's tool policy. All provider workers accept the research-preview Channel warning because they auto-start unattended. This never changes the named-worker tools' permission mode. omp shows a one-time notice on the first session. On a plain `omp` with no picker setting, the `openclaude` models do not appear (the worker tools still do); this is by design.
+- OpenClaude forwards rendered AGENTS, always-applied generic-rule, custom-system, and WATCHDOG text into picker/advisor prompts while replacing omp's rendered tool-loop boilerplate with an exact per-turn contract. Domain-rule and skill descriptions containing `rule://` or `skill://` are reference-only because Claude cannot resolve omp's internal URLs; use AGENTS, an always-applied rule, or custom system text when the full instruction must be enforceable.
+- For ordinary turns, the contract contains exactly the tools in omp's context—their names, descriptions, JSON Schemas, and `toolChoice`. Claude can request one through a capture-only MCP call. OpenClaude authenticates it against that contract and emits a standard omp tool call; omp validates, approves, executes, and appends the result before continuing the same Claude worker. One host call is allowed per Claude turn, and omp can continue the loop for multiple sequential calls. Automatic, `none`, `any`/`required`, and named choices are enforced.
+- OMP one-shot `:side:` requests and `toolChoice: "none"` use a separate bounded lane with an empty host-tool catalog and no Claude-native tools. The ordinary lanes use strict MCP configuration, empty user/project/local setting sources, and disabled auto memory. One-shot generations stop after their reply and reuse one serialized state slot per parent conversation, bounding runtime metadata.
+- Discoverable custom and MCP tools can be mounted by omp behind `xd://`. OpenClaude preserves omp's trusted `read`/`write` device guidance; invocation goes through the offered `write` tool with the documented device path, and omp remains responsible for resolving, validating, approving, and executing that request.
 - `/claude [worker]` shows a project-scoped status report; the footer status line shows the selected worker phase and official usage windows.
-- OpenClaude never reads or uses omp's built-in Anthropic subscription login. `openclaude doctor` warns when omp holds Anthropic credentials and suggests `disabledProviders: [anthropic]` in omp's settings.
+- OpenClaude never reads, imports, or uses omp's Anthropic OAuth tokens. The real Claude Code CLI owns its login, subscription traffic, token refresh, and usage limits. `openclaude doctor` queries only whether an active omp Anthropic credential entry exists and suggests `disabledProviders: [anthropic]` in omp's settings.
 
 Known limitation: omp runs custom-provider replies through a leaked-thinking healer that can move reasoning-style markup (`<think>` tags, ```thinking fences) out of the visible text. When a picker reply contains such markup, the stored message no longer matches OpenClaude's transcript cursor, so the next turn replaces the worker and re-bootstraps once. This is a rare, self-correcting extra worker launch, not a failure.
 
@@ -151,7 +152,9 @@ How it works: the advisor is a full agent that emits notes by calling omp's `adv
 
 ### omp tool-calling scope
 
-OpenClaude picker models return Claude Code's final text and do not surface Claude's native tool use as omp tool calls. The ordinary-turn mapping above constrains which analogous Claude built-ins may run; it does not make Claude call omp's tools. The advisor is the narrow output-side exception: its read-only grant maps to a fixed Claude allowlist and its `advise` call is synthesized. Consequently OpenClaude models work today for ordinary main-model coding turns, as the advisor, and in text-only roles (for example eval's `completion()` slow tier). They do **not** yet work as omp `task`/reviewer subagents or other roles that require the model to drive omp's broader tool loop. This includes Autoresearch: its injected context is preserved best-effort, but OpenClaude cannot call `init_experiment`, `run_experiment`, `log_experiment`, or `update_notes`, so it cannot advance omp's experiment state. Use an omp-native tool-calling model for that loop.
+The ordinary omp provider uses host-tool capture, not Claude-native tool mapping. Any role using omp's normal provider loop can call the tools present in that turn's exact catalog, including extension tools; discoverable devices follow omp's preserved `xd://` `read`/`write` guidance, with invocation through the offered `write` tool. Specialized modes remain bounded by the catalog and instructions omp supplies for their context. Text tool results are sent in full on the immediate continuation, while older results are represented by bounded previews plus identity digests so transcript reuse remains stable.
+
+The advisor is intentionally different. It runs a dedicated `plan` worker with a fixed read-only Claude-native allowlist and synthesizes omp's `advise` output from Claude's review. It does not use the generic host-tool capture path.
 
 ## Named-worker tools
 

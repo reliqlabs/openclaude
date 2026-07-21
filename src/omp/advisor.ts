@@ -450,8 +450,8 @@ export class AdvisorWorkers {
       return { text, ...(usage ? { usage } : {}) }
     } catch (error) {
       // A cancelled, timed-out, or failed advisor turn must not leave its
-      // bypass worker executing native tools after omp has abandoned it. Fence
-      // only the generation that accepted this dispatch; a concurrent
+      // read-only plan worker executing native tools after omp has abandoned
+      // it. Fence only the generation that accepted this dispatch; a concurrent
       // replacement remains untouched. Cleanup failure cannot mask the turn's
       // original error, and close() retains the generation for a later retry.
       const pending = new Map([[workerId, generation]])

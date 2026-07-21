@@ -1,6 +1,10 @@
 import { OpenClaudeHttpError } from "../src/client.js"
+import { canonicalToolCallEntry } from "../src/omp/tool-protocol.js"
 import type { PickerRuntime } from "../src/picker/core.js"
 import {
+  type HostToolCall,
+  type HostToolChoice,
+  type HostToolSpec,
   PROTOCOL_VERSION,
   type RequestRecord,
   type StartWorkerOptions,
@@ -58,9 +62,12 @@ export class FakePickerRuntime implements PickerRuntime {
     text: string
     requestId: string
     expectedGeneration?: string
+    hostTools?: HostToolSpec[]
+    hostToolChoice?: HostToolChoice
   }> = []
   readonly stopAttempts: Array<{ id: string; expectedGeneration?: string }> = []
-  outcome: "final" | "question" | "rate_limit" | "pending" = "final"
+  outcome: "final" | "question" | "tool" | "rate_limit" | "pending" = "final"
+  toolCall: HostToolCall | undefined
   rotateGenerationAfterReset = false
   sendConflict = false
   deferWait = false
@@ -119,7 +126,12 @@ export class FakePickerRuntime implements PickerRuntime {
   async sendMessage(
     workerId: string,
     text: string,
-    options: { requestId?: string; expectedGeneration?: string } = {},
+    options: {
+      requestId?: string
+      expectedGeneration?: string
+      hostTools?: HostToolSpec[]
+      hostToolChoice?: HostToolChoice
+    } = {},
   ): Promise<RequestRecord> {
     const worker = this.workers.get(workerId)
     if (this.rotateBeforeSend && worker) {
@@ -151,12 +163,20 @@ export class FakePickerRuntime implements PickerRuntime {
       created_at: now,
       updated_at: now,
       replies: [],
+      ...(options.hostTools ? { host_tools: structuredClone(options.hostTools) } : {}),
+      ...(options.hostToolChoice !== undefined
+        ? { host_tool_choice: structuredClone(options.hostToolChoice) }
+        : {}),
     }
     this.sends.push({
       workerId,
       text,
       requestId,
       ...(options.expectedGeneration ? { expectedGeneration: options.expectedGeneration } : {}),
+      ...(options.hostTools ? { hostTools: structuredClone(options.hostTools) } : {}),
+      ...(options.hostToolChoice !== undefined
+        ? { hostToolChoice: structuredClone(options.hostToolChoice) }
+        : {}),
     })
     this.requests.set(requestId, record)
     return record
@@ -194,11 +214,25 @@ export class FakePickerRuntime implements PickerRuntime {
         text: "Which branch should I use?",
         created_at: record.updated_at,
       })
+    } else if (this.outcome === "tool") {
+      const toolCall = this.toolCall
+      if (!toolCall) throw new Error("FakePickerRuntime.toolCall is required for a tool outcome")
+      record.phase = "tool_call"
+      record.replies.push({
+        kind: "tool",
+        text: canonicalToolCallEntry(toolCall),
+        tool_call: structuredClone(toolCall),
+        created_at: record.updated_at,
+      })
     } else {
+      const handledText = record.text.replace(
+        /\n\n<openclaude-omp-tool-bridge>[\s\S]*<\/openclaude-omp-tool-bridge>$/,
+        "",
+      )
       record.phase = "completed"
       record.replies.push({
         kind: "final",
-        text: `Claude handled: ${record.text}`,
+        text: `Claude handled: ${handledText}`,
         created_at: record.updated_at,
       })
     }

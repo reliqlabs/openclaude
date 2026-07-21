@@ -539,7 +539,7 @@ async function failActiveRequest(
     delete state.active_request_id
     return
   }
-  if (request && !["completed", "needs_input", "failed"].includes(request.phase)) {
+  if (request && !["tool_call", "completed", "needs_input", "failed"].includes(request.phase)) {
     request.phase = "failed"
     request.error = reason
     request.replies.push({
@@ -993,6 +993,8 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
 
       const tools = normalizeClaudeTools(options.tools)
       const settingSources = normalizeClaudeSettingSources(options.settingSources)
+      const isOmpPicker = options.owner?.kind === "omp_picker"
+      const exposesOmpTool = isOmpPicker && options.owner?.agent !== "advisor"
 
       const now = new Date().toISOString()
       const state: WorkerState = {
@@ -1050,6 +1052,7 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
                 OPENCLAUDE_HOME: runtimeRoot(options.home),
                 OPENCLAUDE_GENERATION: state.generation,
                 OPENCLAUDE_PERMISSION_RELAY: bypass ? "0" : "1",
+                ...(exposesOmpTool ? { OPENCLAUDE_HOST_TOOL_CAPTURE: "1" } : {}),
               },
               alwaysLoad: true,
             },
@@ -1060,6 +1063,11 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
           buildSettings(options.id, state.generation, options.home),
         )
 
+        const allowedTools = [
+          "mcp__openclaude__reply",
+          ...(exposesOmpTool ? ["mcp__openclaude__omp_tool"] : []),
+          ...(isOmpPicker ? (tools ?? []) : []),
+        ].filter((tool, index, all) => all.indexOf(tool) === index)
         const claudeArgs = [
           executable("claude"),
           "--name",
@@ -1069,7 +1077,7 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
           "--settings",
           paths.settings,
           "--allowedTools",
-          "mcp__openclaude__reply",
+          allowedTools.join(","),
         ]
         const shouldResume = options.resume !== false && Boolean(previous?.session_id)
         if (shouldResume) claudeArgs.push("--resume", state.session_id)

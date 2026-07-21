@@ -71,7 +71,7 @@ async function runTurn(
 }
 
 describe("OpenClaude omp picker provider", () => {
-  test("streams a full turn from a dedicated bypass worker with usage", async () => {
+  test("streams a full turn from a capture-only worker with usage", async () => {
     const runtime = new FakePickerRuntime()
     const provider = makeProvider(runtime)
     const { events, message } = await runTurn(provider, {
@@ -96,8 +96,8 @@ describe("OpenClaude omp picker provider", () => {
       cwd: "/repo",
       worktreeMode: "current",
       model: "sonnet",
-      permissionMode: "bypass",
-      tools: ["Bash", "Edit", "Glob", "Grep", "Read", "WebSearch", "Write"],
+      permissionMode: "manual",
+      tools: [],
       strictMcpConfig: true,
       settingSources: [],
       disableAutoMemory: true,
@@ -106,8 +106,14 @@ describe("OpenClaude omp picker provider", () => {
         provider_id: provider.providerId,
         session_id: "ses-main",
         model: "sonnet",
+        agent: "primary",
       },
     })
+    expect(runtime.sends[0]?.hostTools?.map((tool) => tool.name)).toEqual(
+      DEFAULT_OMP_TOOLS.map((tool) => tool.name),
+    )
+    expect(runtime.sends[0]?.hostToolChoice).toBe("auto")
+    expect(runtime.sends[0]?.text).toContain("<openclaude-omp-tool-bridge>")
   })
 
   test("identical retries reuse the same request without a second send", async () => {
@@ -151,7 +157,7 @@ describe("OpenClaude omp picker provider", () => {
       ],
     })
     expect(runtime.starts).toHaveLength(1)
-    expect(runtime.sends.at(-1)?.text).toBe("Second turn")
+    expect(runtime.sends.at(-1)?.text.startsWith("Second turn\n\n")).toBe(true)
 
     await runTurn(provider, {
       messages: [
@@ -274,7 +280,7 @@ describe("OpenClaude omp picker provider", () => {
     const worker = [...runtime.workers.values()][0]
     if (!worker) throw new Error("expected a side-request worker")
     expect(runtime.starts[0]).toMatchObject({
-      permissionMode: "plan",
+      permissionMode: "manual",
       tools: [],
       strictMcpConfig: true,
       settingSources: [],
@@ -323,7 +329,7 @@ describe("OpenClaude omp picker provider", () => {
     expect(runtime.starts).toHaveLength(1)
     expect(runtime.starts[0]).toMatchObject({
       id,
-      permissionMode: "plan",
+      permissionMode: "manual",
       tools: [],
       strictMcpConfig: true,
       settingSources: [],
@@ -340,7 +346,7 @@ describe("OpenClaude omp picker provider", () => {
       cwd: "/repo",
       worktreeMode: "current",
       model: "sonnet",
-      permissionMode: "plan",
+      permissionMode: "manual",
       tools: [],
       strictMcpConfig: true,
       settingSources: [],
@@ -409,9 +415,9 @@ describe("OpenClaude omp picker provider", () => {
 
     expect(runtime.starts).toHaveLength(2)
     expect(runtime.starts[0]?.id).not.toBe(runtime.starts[1]?.id)
-    expect(runtime.starts[0]).toMatchObject({ permissionMode: "bypass" })
+    expect(runtime.starts[0]).toMatchObject({ permissionMode: "manual", tools: [] })
     expect(runtime.starts[1]).toMatchObject({
-      permissionMode: "plan",
+      permissionMode: "manual",
       tools: [],
       strictMcpConfig: true,
       settingSources: [],
@@ -433,7 +439,7 @@ describe("OpenClaude omp picker provider", () => {
     expect(runtime.starts).toHaveLength(2)
     for (const start of runtime.starts) {
       expect(start).toMatchObject({
-        permissionMode: "plan",
+        permissionMode: "manual",
         tools: [],
         strictMcpConfig: true,
         settingSources: [],
@@ -442,7 +448,7 @@ describe("OpenClaude omp picker provider", () => {
     }
   })
 
-  test("maps a reduced omp tool grant without broadening it", async () => {
+  test("forwards a reduced omp tool catalog without granting Claude native tools", async () => {
     const runtime = new FakePickerRuntime()
     const provider = makeProvider(runtime)
     await runTurn(
@@ -456,19 +462,18 @@ describe("OpenClaude omp picker provider", () => {
 
     expect(runtime.starts).toHaveLength(1)
     expect(runtime.starts[0]).toMatchObject({
-      permissionMode: "plan",
-      tools: ["Grep", "Read"],
+      permissionMode: "manual",
+      tools: [],
       strictMcpConfig: true,
       settingSources: [],
       disableAutoMemory: true,
     })
-    expect(runtime.starts[0]?.tools).not.toContain("Bash")
-    expect(runtime.starts[0]?.tools).not.toContain("Edit")
-    expect(runtime.starts[0]?.tools).not.toContain("Write")
+    expect(runtime.sends[0]?.hostTools?.map((tool) => tool.name)).toEqual(["read", "grep", "task"])
   })
 
-  test("fails closed when omp requires an untranslated tool call", async () => {
+  test("forwards required and named tool choices and emits the requested call", async () => {
     const runtime = new FakePickerRuntime()
+    runtime.outcome = "tool"
     const provider = makeProvider(runtime)
     for (const toolChoice of [
       "any",
@@ -477,19 +482,98 @@ describe("OpenClaude omp picker provider", () => {
       { type: "function", name: "todo_write" },
       { type: "function", function: { name: "todo_write" } },
     ] as const) {
+      const selected = typeof toolChoice === "string" ? "read" : "todo_write"
+      const toolCall = {
+        id: `oc-${runtime.sends.length + 1}`,
+        name: selected,
+        arguments: selected === "read" ? { path: "package.json" } : { todos: [] },
+      }
+      runtime.toolCall = toolCall
       const { message } = await runTurn(
         provider,
-        { messages: [{ role: "user", content: "You must call the requested tool" }] },
+        {
+          messages: [{ role: "user", content: "You must call the requested tool" }],
+          tools: [
+            { name: "read", parameters: { type: "object" } },
+            { name: "todo_write", parameters: { type: "object" } },
+          ],
+        },
         {
           sessionId: `ses-required-${typeof toolChoice === "string" ? toolChoice : "specific"}`,
           toolChoice,
         },
       )
-      expect(message.stopReason).toBe("error")
-      expect(message.errorStatus).toBe(409)
-      expect(message.errorMessage).toContain("cannot satisfy omp required or specific tool choices")
+      expect(message.stopReason).toBe("toolUse")
+      expect(message.content).toContainEqual({ type: "toolCall", ...toolCall })
+      expect(runtime.sends.at(-1)?.hostToolChoice).toEqual(toolChoice)
     }
-    expect(runtime.starts).toHaveLength(0)
+    expect(runtime.starts).toHaveLength(5)
+  })
+
+  test("continues the same Claude worker after OMP executes a captured tool call", async () => {
+    const runtime = new FakePickerRuntime()
+    runtime.outcome = "tool"
+    const toolCall = {
+      id: "oc-read-package",
+      name: "read",
+      arguments: { path: "package.json" },
+    }
+    runtime.toolCall = toolCall
+    const provider = makeProvider(runtime)
+    const tools = [
+      {
+        name: "read",
+        description: "Read one file",
+        parameters: {
+          type: "object",
+          properties: { path: { type: "string" } },
+          required: ["path"],
+        },
+      },
+    ]
+
+    const first = await runTurn(
+      provider,
+      { messages: [{ role: "user", content: "Read the package manifest" }], tools },
+      { sessionId: "ses-tool-loop" },
+    )
+    expect(first.events.map((event) => event.type)).toEqual([
+      "start",
+      "toolcall_start",
+      "toolcall_delta",
+      "toolcall_end",
+      "done",
+    ])
+    expect(first.message.stopReason).toBe("toolUse")
+    expect(first.message.content).toEqual([{ type: "toolCall", ...toolCall }])
+
+    runtime.outcome = "final"
+    const second = await runTurn(
+      provider,
+      {
+        messages: [
+          { role: "user", content: "Read the package manifest" },
+          first.message,
+          {
+            role: "toolResult",
+            toolCallId: "oc-read-package",
+            toolName: "read",
+            content: [{ type: "text", text: '{"name":"@reliqlabs/openclaude"}' }],
+            isError: false,
+          },
+        ],
+        tools,
+      },
+      { sessionId: "ses-tool-loop" },
+    )
+
+    expect(second.message.stopReason).toBe("stop")
+    expect(second.message.content[0]).toMatchObject({ type: "text" })
+    expect((second.message.content[0] as { text?: string }).text).toContain("@reliqlabs/openclaude")
+    expect(runtime.starts).toHaveLength(1)
+    expect(runtime.sends).toHaveLength(2)
+    expect(runtime.sends[1]?.text.startsWith("Tool result (read)")).toBe(true)
+    expect(runtime.sends[1]?.text).not.toContain("taking over an existing omp conversation")
   })
 
   test("retains a side worker for close to retry when its first stop fails", async () => {
@@ -526,7 +610,7 @@ describe("OpenClaude omp picker provider", () => {
       cwd: "/repo",
       worktreeMode: "current",
       model: "sonnet",
-      permissionMode: "plan",
+      permissionMode: "manual",
       tools: [],
       strictMcpConfig: true,
       settingSources: [],
@@ -595,8 +679,8 @@ describe("OpenClaude omp picker provider", () => {
       cwd: "/repo",
       worktreeMode: "current",
       model: "sonnet",
-      permissionMode: "bypass",
-      tools: ["Bash", "Edit", "Glob", "Grep", "Read", "WebSearch", "Write"],
+      permissionMode: "manual",
+      tools: [],
       strictMcpConfig: true,
       settingSources: [],
       disableAutoMemory: true,
@@ -801,40 +885,35 @@ describe("OpenClaude omp picker provider", () => {
     expect(worker.online).toBe(false)
   })
 
-  test("generation-fences the prior main worker when omp tool grants change", async () => {
+  test("reuses the main worker when the host tool catalog changes", async () => {
     const runtime = new FakePickerRuntime()
     const provider = makeProvider(runtime)
-    await runTurn(
+    const firstTurn = await runTurn(
       provider,
       { messages: [{ role: "user", content: "Full tool turn" }] },
       { sessionId: "ses-policy-rotation" },
     )
     const first = runtime.starts[0]
-    const firstGeneration = runtime.workers.get(first?.id ?? "")?.generation
-    if (!first || !firstGeneration) throw new Error("expected first picker worker")
+    if (!first) throw new Error("expected first picker worker")
 
     await runTurn(
       provider,
       {
-        messages: [{ role: "user", content: "Read-only turn" }],
+        messages: [
+          { role: "user", content: "Full tool turn" },
+          firstTurn.message,
+          { role: "user", content: "Read-only turn" },
+        ],
         tools: [{ name: "read" }, { name: "grep" }],
       },
       { sessionId: "ses-policy-rotation" },
     )
 
-    expect(runtime.starts).toHaveLength(2)
-    expect(runtime.starts[1]?.id).toBe(first.id)
-    expect(runtime.starts[1]).toMatchObject({
-      permissionMode: "plan",
-      tools: ["Grep", "Read"],
-      replace: true,
-      resume: false,
-      expectedPreviousGeneration: firstGeneration,
-    })
-    expect(runtime.stopAttempts).toContainEqual({
-      id: first.id,
-      expectedGeneration: firstGeneration,
-    })
+    expect(runtime.starts).toHaveLength(1)
+    expect(runtime.sends).toHaveLength(2)
+    expect(runtime.sends[0]?.hostTools).toHaveLength(DEFAULT_OMP_TOOLS.length)
+    expect(runtime.sends[1]?.hostTools?.map((tool) => tool.name)).toEqual(["read", "grep"])
+    expect(runtime.stopAttempts).toHaveLength(0)
   })
 
   test("does not rotate a main worker policy while an overlapping turn is active", async () => {
@@ -860,11 +939,12 @@ describe("OpenClaude omp picker provider", () => {
     for (let attempt = 0; attempt < 100 && runtime.sends.length < 2; attempt++) await Bun.sleep(1)
     expect(runtime.sends).toHaveLength(2)
     expect(runtime.starts).toHaveLength(2)
+    expect(runtime.starts[1]).toMatchObject({ permissionMode: "manual", tools: [] })
     runtime.completeDeferredWait()
     await reduced
   })
 
-  test("does not reinterpret mixed-case custom tool names as native Claude grants", async () => {
+  test("preserves mixed-case custom host tool names without native Claude grants", async () => {
     const runtime = new FakePickerRuntime()
     const provider = makeProvider(runtime)
     await runTurn(provider, {
@@ -880,8 +960,15 @@ describe("OpenClaude omp picker provider", () => {
 
     expect(runtime.starts).toHaveLength(1)
     expect(runtime.starts[0]).toMatchObject({
-      permissionMode: "plan",
-      tools: ["Read"],
+      permissionMode: "manual",
+      tools: [],
     })
+    expect(runtime.sends[0]?.hostTools?.map((tool) => tool.name)).toEqual([
+      "READ",
+      "Bash",
+      "constructor",
+      "toString",
+      "read",
+    ])
   })
 })

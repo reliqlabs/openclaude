@@ -157,6 +157,7 @@ describe("OpenClaude CLI process behavior", () => {
   })
 
   test("maps blocking request outcomes to stable exit codes", async () => {
+    expect(blockingRequestExitCode(request("tool_call"))).toBe(0)
     expect(blockingRequestExitCode(request("completed"))).toBe(0)
     expect(blockingRequestExitCode(request("needs_input"))).toBe(0)
     expect(blockingRequestExitCode(request("failed"))).toBe(1)
@@ -164,6 +165,7 @@ describe("OpenClaude CLI process behavior", () => {
     expect(blockingRequestExitCode(request("working"))).toBe(2)
 
     for (const [phase, expected] of [
+      ["tool_call", 0],
       ["completed", 0],
       ["failed", 1],
       ["sent", 2],

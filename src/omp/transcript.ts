@@ -1,5 +1,6 @@
 import { digest, PickerError } from "../picker/core.js"
 import type { PiContext, PiMessage, PiTextContent, PiUserContent } from "./pi-types.js"
+import { canonicalToolCallEntry, canonicalToolJson } from "./tool-protocol.js"
 
 const TOOL_RESULT_PREVIEW_LIMIT = 400
 const OMP_PROJECT_PROMPT_HEADER = "PROJECT\n==================================="
@@ -41,42 +42,13 @@ function userText(content: PiUserContent): { text: string; unsupported: string[]
   return { text: text.join("\n"), unsupported }
 }
 
-function canonicalJson(value: unknown): string {
-  const seen = new WeakSet<object>()
-  const normalize = (entry: unknown): unknown => {
-    if (
-      entry === null ||
-      typeof entry === "string" ||
-      typeof entry === "number" ||
-      typeof entry === "boolean"
-    ) {
-      return entry
-    }
-    if (typeof entry === "bigint") return entry.toString()
-    if (Array.isArray(entry)) return entry.map(normalize)
-    if (entry && typeof entry === "object") {
-      if (seen.has(entry)) return "[circular]"
-      seen.add(entry)
-      const normalized = Object.fromEntries(
-        Object.keys(entry as Record<string, unknown>)
-          .sort()
-          .map((key) => [key, normalize((entry as Record<string, unknown>)[key])]),
-      )
-      seen.delete(entry)
-      return normalized
-    }
-    return String(entry)
-  }
-  return JSON.stringify(normalize(value))
-}
-
 function blockType(block: object): string {
   const type = (block as { type?: unknown }).type
   return typeof type === "string" && type ? type : "unknown"
 }
 
 function blockPlaceholder(scope: string, block: object): string {
-  return `[${scope} ${blockType(block)} digest=${digest(canonicalJson(block), 16)}]`
+  return `[${scope} ${blockType(block)} digest=${digest(canonicalToolJson(block), 16)}]`
 }
 
 function historicalUserEntry(content: PiUserContent, scope: "user" | "developer"): string {
@@ -105,10 +77,16 @@ function assistantEntry(message: Extract<PiMessage, { role: "assistant" }>): str
       block.type === "toolCall" &&
       typeof (block as { name?: unknown }).name === "string"
     ) {
-      const tool = block as { name: string; arguments?: unknown }
+      const tool = block as { id?: unknown; name: string; arguments?: unknown }
       // Preserve content-block ordering and bind history identity to the full
       // canonical arguments without forwarding an unbounded payload.
-      lines.push(`[ran tool ${tool.name} args=${digest(canonicalJson(tool.arguments), 16)}]`)
+      lines.push(
+        canonicalToolCallEntry({
+          id: typeof tool.id === "string" ? tool.id : "",
+          name: tool.name,
+          arguments: (tool.arguments ?? {}) as Record<string, unknown>,
+        }),
+      )
     } else if (block.type !== "thinking" && block.type !== "redactedThinking") {
       // Omp history may carry images or provider-specific blocks even though
       // this text-only adapter cannot forward them. Bind the cursor identity
@@ -151,7 +129,7 @@ function toolResultEntry(message: Extract<PiMessage, { role: "toolResult" }>): s
     rendered.length > TOOL_RESULT_PREVIEW_LIMIT
       ? `${rendered.slice(0, TOOL_RESULT_PREVIEW_LIMIT)}…`
       : rendered
-  const identity = blocks.some((block) => block?.type !== "text") ? canonicalJson(blocks) : text
+  const identity = blocks.some((block) => block?.type !== "text") ? canonicalToolJson(blocks) : text
   return `${label} (${name}): ${preview}\n[result digest ${digest(identity, 16)}]`
 }
 
@@ -359,26 +337,39 @@ export function extractOmpTurn(context: PiContext): OmpTurn {
     throw new PickerError("messages must be a non-empty array", 400, "invalid_messages")
   }
 
-  // omp appends developer-role messages after the user prompt (auto-read
-  // @file mentions, next-turn injections, xdev mount notices) and can drive
-  // agent-initiated continuation turns with no trailing user message at all.
-  // The incremental turn is therefore the trailing contiguous run of user and
-  // developer messages, which must contain at least one user turn.
-  const isTrailing = (role: string) => role === "user" || role === "developer"
-  if (!isTrailing(messages.at(-1)?.role ?? "")) {
+  // Ordinary prompts end in a contiguous user/developer batch. After OMP
+  // executes a provider-emitted call, it invokes the provider again with one
+  // or more trailing toolResult messages instead. Exclude either incremental
+  // batch from the prefix hash so it matches the cursor committed for the
+  // preceding assistant response.
+  const latestRole = messages.at(-1)?.role ?? ""
+  const toolContinuation = latestRole === "toolResult"
+  const isPromptSegment = (role: string) => role === "user" || role === "developer"
+  if (!toolContinuation && !isPromptSegment(latestRole)) {
     throw new PickerError(
-      "the newest omp message must be a user or developer turn",
+      "the newest omp message must be a user, developer, or tool-result turn",
       400,
       "missing_user_turn",
     )
   }
 
   let prefixEnd = messages.length
-  while (prefixEnd > 0 && isTrailing(messages[prefixEnd - 1]?.role ?? "")) prefixEnd--
+  while (
+    prefixEnd > 0 &&
+    (toolContinuation
+      ? messages[prefixEnd - 1]?.role === "toolResult"
+      : isPromptSegment(messages[prefixEnd - 1]?.role ?? ""))
+  ) {
+    prefixEnd--
+  }
   const trailingMessages = messages.slice(prefixEnd)
 
   const trailing: string[] = []
   for (const message of trailingMessages) {
+    if (message.role === "toolResult") {
+      trailing.push(toolResultEntry(message))
+      continue
+    }
     if (message.role !== "user" && message.role !== "developer") continue
     const content = userText(message.content)
     if (content.unsupported.length) {
@@ -397,7 +388,7 @@ export function extractOmpTurn(context: PiContext): OmpTurn {
     trailing.push(message.role === "developer" ? `omp developer instruction: ${text}` : text)
   }
   const latest = trailing.join("\n\n").trim()
-  if (!latest) throw new PickerError("the newest user turn is empty", 400, "empty_prompt")
+  if (!latest) throw new PickerError("the newest omp turn is empty", 400, "empty_prompt")
   if (latest.length > 500_000) {
     throw new PickerError("the newest user turn exceeds 500 KB", 413, "prompt_too_large")
   }
@@ -428,7 +419,7 @@ export function extractOmpTurn(context: PiContext): OmpTurn {
           : [
               ...systemEntries,
               "Earlier conversation transcript omitted because it was too large.",
-              `User: ${latest}`,
+              `Current omp turn: ${latest}`,
             ].join("\n\n"),
       ].join("\n")
 

@@ -6,6 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js"
 import { z } from "zod"
 import packageMetadata from "../package.json"
+import { canonicalToolCallEntry } from "./omp/tool-protocol.js"
 import { withWorkerLock } from "./runtime/lock.js"
 import { workerPaths } from "./runtime/paths.js"
 import { inferRequestPromptId, reconcileActiveRequestFromHooks } from "./runtime/reconcile.js"
@@ -19,6 +20,9 @@ import {
 } from "./runtime/state.js"
 import {
   type ClaudeReply,
+  type HostToolCall,
+  type HostToolChoice,
+  type HostToolSpec,
   type PermissionRequest,
   PROTOCOL_VERSION,
   type ReplyKind,
@@ -50,6 +54,7 @@ const token = (await readFile(paths.token, "utf8")).trim()
 if (!token) throw new Error("OpenClaude worker token is empty")
 
 const relayPermissions = process.env.OPENCLAUDE_PERMISSION_RELAY !== "0"
+const captureHostTools = process.env.OPENCLAUDE_HOST_TOOL_CAPTURE === "1"
 const initialState = await readWorkerState(workerId)
 if (!initialState) throw new Error(`Worker state does not exist: ${workerId}`)
 if (initialState.generation !== generation) throw new Error("OpenClaude worker generation is stale")
@@ -96,7 +101,10 @@ const mcp = new Server(
       "mcp__openclaude__reply using the exact request_id. You may send progress updates. When the " +
       "turn is done, call reply exactly once with kind=final. If you need user input, call it with " +
       "kind=question and stop. On failure call it with kind=error. Do not use AskUserQuestion for " +
-      "remote questions, and never invent or reuse a request_id.",
+      "remote questions, and never invent or reuse a request_id." +
+      (captureHostTools
+        ? " For an OMP picker request, use mcp__openclaude__omp_tool to return an offered host tool call instead of pretending to execute it. A successful omp_tool call ends the turn; do not call reply afterward."
+        : ""),
   },
 )
 
@@ -167,8 +175,57 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
       _meta: { "anthropic/alwaysLoad": true },
     },
+    ...(captureHostTools
+      ? [
+          {
+            name: "omp_tool",
+            description:
+              "Return one tool request for OMP to execute. Use only a name offered in the active turn, pass its arguments as an object, then stop without calling reply.",
+            inputSchema: {
+              type: "object" as const,
+              properties: {
+                request_id: {
+                  type: "string",
+                  description: "The exact request_id attribute from the inbound channel event",
+                },
+                name: {
+                  type: "string",
+                  description: "The exact host tool name offered in this OMP turn",
+                },
+                arguments: {
+                  type: "object",
+                  description: "Arguments matching the offered host tool schema",
+                  additionalProperties: true,
+                },
+              },
+              required: ["request_id", "name", "arguments"],
+              additionalProperties: false,
+            },
+            _meta: { "anthropic/alwaysLoad": true },
+          },
+        ]
+      : []),
   ],
 }))
+
+function toolResultError(text: string): {
+  isError: true
+  content: Array<{ type: "text"; text: string }>
+} {
+  return { isError: true, content: [{ type: "text", text }] }
+}
+
+function selectedHostTool(choice: HostToolChoice | undefined): string | undefined {
+  if (!choice || typeof choice === "string") return undefined
+  if (choice.type === "tool") return choice.name
+  return "function" in choice ? choice.function.name : choice.name
+}
+
+function hostChoiceRequiresTool(choice: HostToolChoice | undefined): boolean {
+  return (
+    choice === "any" || choice === "required" || (Boolean(choice) && typeof choice === "object")
+  )
+}
 
 function isTerminalReply(
   reply: ClaudeReply,
@@ -180,7 +237,7 @@ function requestIsTerminal(record: RequestRecord | undefined): boolean {
   return Boolean(
     !record ||
       record.phase === "finishing" ||
-      ["completed", "needs_input", "failed"].includes(record.phase) ||
+      ["tool_call", "completed", "needs_input", "failed"].includes(record.phase) ||
       record.replies.some(isTerminalReply),
   )
 }
@@ -202,6 +259,77 @@ async function reconcileBeforePermission(draft: WorkerState): Promise<boolean> {
 
 mcp.setRequestHandler(CallToolRequestSchema, (request) =>
   withCurrentGeneration(async (draft) => {
+    if (request.params.name === "omp_tool") {
+      if (!captureHostTools) throw new Error("Unknown tool: omp_tool")
+      const args = request.params.arguments as Record<string, unknown> | undefined
+      const requestId = typeof args?.request_id === "string" ? args.request_id : ""
+      const name = typeof args?.name === "string" ? args.name : ""
+      const toolArguments = args?.arguments
+      if (
+        !requestId ||
+        !name ||
+        !toolArguments ||
+        typeof toolArguments !== "object" ||
+        Array.isArray(toolArguments)
+      ) {
+        return toolResultError("request_id, offered name, and object arguments are required")
+      }
+      if (draft.active_request_id !== requestId) {
+        return toolResultError(`Request is not the active turn: ${requestId}`)
+      }
+      const record = await readRequest(workerId, requestId)
+      if (!record) return toolResultError(`Unknown or stale OpenClaude request: ${requestId}`)
+      if (requestIsTerminal(record)) {
+        draft.pending_permissions = []
+        draft.phase = "finishing"
+        await writeWorkerState(draft)
+        return toolResultError(`Request already has a terminal reply: ${record.phase}`)
+      }
+
+      const offered = record.host_tools?.find((tool) => tool.name === name)
+      if (!offered) return toolResultError(`Host tool is not offered for this turn: ${name}`)
+      if (record.host_tool_choice === "none") {
+        return toolResultError("This turn forbids host tool calls")
+      }
+      const selected = selectedHostTool(record.host_tool_choice)
+      if (selected && selected !== name) {
+        return toolResultError(`This turn requires host tool ${selected}, not ${name}`)
+      }
+
+      const toolCall: HostToolCall = {
+        id: `oc-${crypto.randomUUID()}`,
+        name,
+        arguments: structuredClone(toolArguments as Record<string, unknown>),
+      }
+      const promptId = inferRequestPromptId(
+        draft,
+        record,
+        await readRecentEvents(workerId, undefined, 100),
+      )
+      if (promptId) record.prompt_id = promptId
+      record.replies.push({
+        kind: "tool",
+        text: canonicalToolCallEntry(toolCall),
+        tool_call: toolCall,
+        created_at: new Date().toISOString(),
+      })
+      // Like a final reply, the captured intent becomes observable only after
+      // the correlated Stop hook proves Claude's turn has actually ended.
+      record.phase = "finishing"
+      await writeRequest(workerId, record)
+      draft.pending_permissions = []
+      draft.phase = "finishing"
+      delete draft.error
+      await writeWorkerState(draft)
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: "Host tool request delivered to OMP. End this turn now without calling reply.",
+          },
+        ],
+      }
+    }
     if (request.params.name !== "reply") throw new Error(`Unknown tool: ${request.params.name}`)
     const args = request.params.arguments as Record<string, unknown> | undefined
     const requestId = typeof args?.request_id === "string" ? args.request_id : ""
@@ -233,7 +361,10 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
     }
 
     const recordedTerminal = record.replies.find(isTerminalReply)
-    if (["completed", "needs_input", "failed"].includes(record.phase) || recordedTerminal) {
+    if (
+      ["tool_call", "completed", "needs_input", "failed"].includes(record.phase) ||
+      recordedTerminal
+    ) {
       // A terminal reply is a proposed completion, not the end of Claude's
       // agent loop. Retain the active lease until its prompt-correlated Stop or
       // StopFailure hook arrives; otherwise a caller can overlap another turn
@@ -244,6 +375,18 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
       return {
         content: [{ type: "text", text: `Request already has a terminal reply: ${record.phase}` }],
       }
+    }
+
+    if (
+      (kind === "final" || kind === "question") &&
+      hostChoiceRequiresTool(record.host_tool_choice)
+    ) {
+      const selected = selectedHostTool(record.host_tool_choice)
+      return toolResultError(
+        selected
+          ? `This turn requires a call to host tool ${selected} before it can finish`
+          : "This turn requires a host tool call before it can finish",
+      )
     }
 
     const typedKind = kind as ReplyKind
@@ -396,6 +539,64 @@ async function parseBody(request: Request): Promise<Record<string, unknown>> {
   return value as Record<string, unknown>
 }
 
+function objectRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value)
+}
+
+function parseHostTools(value: unknown): HostToolSpec[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > 256) {
+    throw new Error("host_tools must be an array of at most 256 tools")
+  }
+  const names = new Set<string>()
+  return value.map((entry) => {
+    if (!objectRecord(entry)) throw new Error("each host tool must be an object")
+    const name = entry.name
+    const description = entry.description
+    const inputSchema = entry.input_schema
+    if (typeof name !== "string" || !name || name !== name.trim() || name.length > 256) {
+      throw new Error("each host tool requires a non-empty name of at most 256 characters")
+    }
+    if (names.has(name)) throw new Error(`duplicate host tool name: ${name}`)
+    names.add(name)
+    if (description !== undefined && typeof description !== "string") {
+      throw new Error(`host tool ${name} description must be a string`)
+    }
+    if (!objectRecord(inputSchema)) {
+      throw new Error(`host tool ${name} input_schema must be an object`)
+    }
+    return {
+      name,
+      ...(description !== undefined ? { description } : {}),
+      input_schema: inputSchema,
+    }
+  })
+}
+
+function parseHostToolChoice(value: unknown): HostToolChoice | undefined {
+  if (value === undefined) return undefined
+  if (value === "auto" || value === "none" || value === "any" || value === "required") {
+    return value
+  }
+  if (!objectRecord(value)) throw new Error("host_tool_choice has an invalid shape")
+  const type = value.type
+  if (type === "tool" && typeof value.name === "string" && value.name) {
+    return { type, name: value.name }
+  }
+  if (type === "function" && typeof value.name === "string" && value.name) {
+    return { type, name: value.name }
+  }
+  if (
+    type === "function" &&
+    objectRecord(value.function) &&
+    typeof value.function.name === "string" &&
+    value.function.name
+  ) {
+    return { type, function: { name: value.function.name } }
+  }
+  throw new Error("host_tool_choice has an invalid shape")
+}
+
 let acceptingMessage = false
 
 http = Bun.serve({
@@ -435,6 +636,34 @@ http = Bun.serve({
           if (!text) return json({ error: "text is required" }, 400)
           if (text.length > 500_000) return json({ error: "text exceeds 500 KB" }, 413)
 
+          let hostTools: HostToolSpec[] | undefined
+          let hostToolChoice: HostToolChoice | undefined
+          try {
+            hostTools = parseHostTools(body.host_tools)
+            hostToolChoice = parseHostToolChoice(body.host_tool_choice)
+          } catch (error) {
+            return json({ error: error instanceof Error ? error.message : String(error) }, 400)
+          }
+          if (
+            !captureHostTools &&
+            (Object.hasOwn(body, "host_tools") || Object.hasOwn(body, "host_tool_choice"))
+          ) {
+            return json({ error: "host tool capture is disabled for this worker" }, 400)
+          }
+          if (hostToolChoice !== undefined && hostTools === undefined) {
+            return json({ error: "host_tool_choice requires host_tools" }, 400)
+          }
+          const selected = selectedHostTool(hostToolChoice)
+          if (selected && !hostTools?.some((tool) => tool.name === selected)) {
+            return json({ error: `host_tool_choice names an unavailable tool: ${selected}` }, 400)
+          }
+          if ((hostToolChoice === "any" || hostToolChoice === "required") && !hostTools?.length) {
+            return json(
+              { error: `${hostToolChoice} host_tool_choice requires an offered tool` },
+              400,
+            )
+          }
+
           const admission = await withCurrentGeneration(async (draft) => {
             if (draft.active_request_id) {
               return {
@@ -459,6 +688,8 @@ http = Bun.serve({
               created_at: now,
               updated_at: now,
               replies: [],
+              ...(hostTools !== undefined ? { host_tools: hostTools } : {}),
+              ...(hostToolChoice !== undefined ? { host_tool_choice: hostToolChoice } : {}),
             }
             await writeRequest(workerId, record)
             draft.active_request_id = requestId
@@ -489,7 +720,10 @@ http = Bun.serve({
             await withCurrentGeneration(async (draft) => {
               if (draft.active_request_id !== requestId) return
               const record = await readRequest(workerId, requestId)
-              if (record && !["completed", "needs_input", "failed"].includes(record.phase)) {
+              if (
+                record &&
+                !["tool_call", "completed", "needs_input", "failed"].includes(record.phase)
+              ) {
                 record.phase = "failed"
                 record.error = message
                 record.replies.push({
@@ -629,7 +863,7 @@ await withCurrentGeneration(async (draft) => {
       (!active ||
         draft.phase === "finishing" ||
         active.phase === "finishing" ||
-        ["completed", "needs_input", "failed"].includes(active.phase) ||
+        ["tool_call", "completed", "needs_input", "failed"].includes(active.phase) ||
         active.replies.some(isTerminalReply)),
   )
   draft.phase = activeIsFenced
@@ -704,7 +938,10 @@ function shutdown(): Promise<void> {
         if (requestId) {
           try {
             const record = await readRequest(workerId, requestId)
-            if (record && !["completed", "needs_input", "failed"].includes(record.phase)) {
+            if (
+              record &&
+              !["tool_call", "completed", "needs_input", "failed"].includes(record.phase)
+            ) {
               record.phase = "failed"
               record.error = "channel_closed"
               record.replies.push({

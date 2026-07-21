@@ -66,7 +66,7 @@ async function main(): Promise<void> {
           if (
             !record ||
             record.phase === "finishing" ||
-            ["completed", "needs_input", "failed"].includes(record.phase) ||
+            ["tool_call", "completed", "needs_input", "failed"].includes(record.phase) ||
             record.replies.some((reply) => reply.kind !== "progress")
           ) {
             state.phase = "finishing"

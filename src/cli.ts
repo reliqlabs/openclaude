@@ -294,7 +294,13 @@ export function formatDoctor(report: Record<string, unknown>): string {
 
 export function blockingRequestExitCode(record: Pick<RequestRecord, "phase">): 0 | 1 | 2 {
   if (record.phase === "failed") return 1
-  if (record.phase === "completed" || record.phase === "needs_input") return 0
+  if (
+    record.phase === "tool_call" ||
+    record.phase === "completed" ||
+    record.phase === "needs_input"
+  ) {
+    return 0
+  }
   return 2
 }
 

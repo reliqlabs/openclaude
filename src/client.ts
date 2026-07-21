@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises"
 import { workerPaths } from "./runtime/paths.js"
 import { listWorkerSnapshots, readRequest, workerSnapshot } from "./runtime/state.js"
-import type { RequestRecord, WorkerSnapshot } from "./types.js"
+import type { HostToolChoice, HostToolSpec, RequestRecord, WorkerSnapshot } from "./types.js"
 
 export class OpenClaudeHttpError extends Error {
   constructor(
@@ -112,6 +112,8 @@ export async function sendMessage(
     home?: string
     signal?: AbortSignal
     expectedGeneration?: string
+    hostTools?: HostToolSpec[]
+    hostToolChoice?: HostToolChoice
   } = {},
 ): Promise<RequestRecord> {
   return api<RequestRecord>(
@@ -122,6 +124,10 @@ export async function sendMessage(
       body: JSON.stringify({
         text,
         ...(options.requestId ? { request_id: options.requestId } : {}),
+        ...(options.hostTools ? { host_tools: options.hostTools } : {}),
+        ...(options.hostToolChoice !== undefined
+          ? { host_tool_choice: options.hostToolChoice }
+          : {}),
       }),
       ...(options.signal ? { signal: options.signal } : {}),
     },
@@ -201,7 +207,7 @@ export async function waitForRequest(
       replyCount = record.replies.length
       options.onProgress?.(record)
     }
-    if (["completed", "needs_input", "failed"].includes(record.phase)) return record
+    if (["tool_call", "completed", "needs_input", "failed"].includes(record.phase)) return record
     if (Date.now() >= deadline) return record
     if (!options.signal) {
       await Bun.sleep(pollMs)

@@ -34,56 +34,29 @@ import type {
   PiUsage,
 } from "./pi-types.js"
 import { OmpAssistantStream } from "./stream.js"
+import { ompToolContract, ompToolPrompt } from "./tool-bridge.js"
 import { extractOmpTurn } from "./transcript.js"
 
 export const OMP_PICKER_PROVIDER_ID = "openclaude"
 export const OMP_PICKER_API = "openclaude-channel"
 const PROGRESS_POLL_MS = 1_000
-const OMP_TO_CLAUDE_TOOLS = {
-  read: "Read",
-  grep: "Grep",
-  glob: "Glob",
-  bash: "Bash",
-  edit: "Edit",
-  write: "Write",
-  web_search: "WebSearch",
-} as const
-const MUTATING_CLAUDE_TOOLS = new Set(["Bash", "Edit", "Write"])
 
 interface OmpLaunchPolicy {
   key: string
   lane: string
-  permissionMode: "bypass" | "plan"
+  permissionMode: "manual"
   tools: string[]
 }
 
-function ompLaunchPolicy(context: PiContext, forceNoTools: boolean): OmpLaunchPolicy {
-  const names = forceNoTools
-    ? []
-    : (Array.isArray(context.tools) ? context.tools : [])
-        .map((tool) =>
-          tool && typeof tool === "object" && typeof (tool as { name?: unknown }).name === "string"
-            ? (tool as { name: string }).name
-            : undefined,
-        )
-        .filter((name): name is string => Boolean(name))
-  const tools = [
-    ...new Set(
-      names.flatMap((name) =>
-        Object.hasOwn(OMP_TO_CLAUDE_TOOLS, name)
-          ? [OMP_TO_CLAUDE_TOOLS[name as keyof typeof OMP_TO_CLAUDE_TOOLS]]
-          : [],
-      ),
-    ),
-  ].sort()
-  const permissionMode = tools.some((tool) => MUTATING_CLAUDE_TOOLS.has(tool)) ? "bypass" : "plan"
-  const signature = `${permissionMode}\0${tools.join("\0")}`
+function ompLaunchPolicy(forceNoTools: boolean): OmpLaunchPolicy {
+  const permissionMode = "manual" as const
+  const tools: string[] = []
+  const signature = `${permissionMode}\0host-tool-bridge`
   return {
     key: digest(signature, 16),
-    // Ordinary turns keep one deterministic worker id across grant changes.
-    // The picker core then generation-fences the old policy before relaunch,
-    // including after a host crash. Explicit no-tool and one-shot side turns
-    // remain on their separate disposable lane.
+    // OMP owns execution and approval. Claude receives only the capture-only
+    // MCP bridge, never a similarly named native tool. Explicit no-tool and
+    // one-shot side turns remain on their separate disposable lane.
     lane: forceNoTools ? "side" : "primary",
     permissionMode,
     tools,
@@ -246,9 +219,13 @@ class TurnEmitter {
    * turn that calls any tool the advisor was not granted, so callers must only
    * emit tools that are in the advisor's set (advise/read/grep/glob).
    */
-  toolCall(name: string, args: Record<string, unknown>, usage: PiUsage): void {
+  toolCall(
+    name: string,
+    args: Record<string, unknown>,
+    usage: PiUsage,
+    id = `oc-${randomUUID()}`,
+  ): void {
     this.closeThinking()
-    const id = `oc-${randomUUID()}`
     const contentIndex = this.message.content.length
     const block = { type: "toolCall" as const, id, name, arguments: args }
     this.message.content.push(block)
@@ -602,14 +579,8 @@ export function createOmpPickerProvider(options: OmpPickerOptions): OmpPickerPro
           const sideMarker = sessionId.indexOf(":side:")
           const oneShotSide = sideMarker >= 0
           const toolChoice = streamOptions?.toolChoice
-          if (toolChoice !== undefined && toolChoice !== "auto" && toolChoice !== "none") {
-            throw new PickerError(
-              "OpenClaude cannot satisfy omp required or specific tool choices because Claude Code native tools do not produce omp tool calls",
-              409,
-              "unsupported_tool_choice",
-            )
-          }
-          const policy = ompLaunchPolicy(context, oneShotSide || toolChoice === "none")
+          const toolContract = ompToolContract(context, oneShotSide ? "none" : toolChoice)
+          const policy = ompLaunchPolicy(oneShotSide || toolChoice === "none")
           const workerSessionId = oneShotSide
             ? `${sessionId.slice(0, sideMarker) || "default"}:side`
             : sessionId
@@ -630,6 +601,14 @@ export function createOmpPickerProvider(options: OmpPickerOptions): OmpPickerPro
           const lane = policy.lane
           const parsed = extractOmpTurn(context)
           const workerId = pickerWorkerId(directory, workerSessionId, model.id, lane)
+          const requestId = pickerRequestId(
+            sessionId,
+            model.id,
+            parsed.messageKey,
+            `${parsed.latest}\0${toolContract.key}`,
+            lane,
+            parsed.prefixHash,
+          )
           if (!oneShotSide) {
             // Policy-specific picker sessions share this policy-independent
             // worker id. Hold one stream-wide gate so a grant rotation cannot
@@ -666,20 +645,15 @@ export function createOmpPickerProvider(options: OmpPickerOptions): OmpPickerPro
           const effort = toClaudeEffort(streamOptions?.reasoning, streamOptions?.disableReasoning)
           const turn = await session.admit({
             workerId,
-            requestId: pickerRequestId(
-              sessionId,
-              model.id,
-              parsed.messageKey,
-              parsed.latest,
-              lane,
-              parsed.prefixHash,
-            ),
+            requestId,
             model: model.id,
             owner,
-            latest: parsed.latest,
-            bootstrap: parsed.bootstrap,
+            latest: ompToolPrompt(parsed.latest, requestId, toolContract),
+            bootstrap: ompToolPrompt(parsed.bootstrap, requestId, toolContract),
             transcript: parsed.transcript,
             prefixHash: parsed.prefixHash,
+            hostTools: toolContract.tools,
+            hostToolChoice: toolContract.choice,
             signal: turnSignal,
             // Apply the selected thinking effort to the live worker just before
             // the turn is delivered. Claude Code holds effort as session state, so
@@ -722,7 +696,19 @@ export function createOmpPickerProvider(options: OmpPickerOptions): OmpPickerPro
               settled = true
               stopPolling()
               emitter.progress(completion.record)
-              emitter.done(completion.text, piUsage(completion.usage))
+              const toolCall = completion.record.replies
+                .toReversed()
+                .find((reply) => reply.kind === "tool")?.tool_call
+              if (toolCall) {
+                emitter.toolCall(
+                  toolCall.name,
+                  toolCall.arguments,
+                  piUsage(completion.usage),
+                  toolCall.id,
+                )
+              } else {
+                emitter.done(completion.text, piUsage(completion.usage))
+              }
             }
           } catch (error) {
             if (!settled) {

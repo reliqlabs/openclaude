@@ -40,7 +40,7 @@ export function formatRequest(record: RequestRecord): string {
     return `${heading}:\n${reply.text}`
   })
   if (!messages.length) messages.push(`Claude request ${record.id} is ${record.phase}.`)
-  if (!["completed", "needs_input", "failed"].includes(record.phase)) {
+  if (!["tool_call", "completed", "needs_input", "failed"].includes(record.phase)) {
     messages.push(`Request id: ${record.id} (use claude_wait to continue waiting)`)
   }
   return messages.join("\n\n")

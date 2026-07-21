@@ -9,6 +9,8 @@ import {
 import { startWorker, stopWorker } from "../manager.js"
 import { writePickerCursor } from "../runtime/state.js"
 import type {
+  HostToolChoice,
+  HostToolSpec,
   PickerCursor,
   PickerWorkerOwner,
   RequestRecord,
@@ -36,6 +38,8 @@ export interface PickerRuntime {
       home?: string
       signal?: AbortSignal
       expectedGeneration?: string
+      hostTools?: HostToolSpec[]
+      hostToolChoice?: HostToolChoice
     },
   ): Promise<RequestRecord>
   getRequest(
@@ -84,7 +88,7 @@ export const defaultPickerRuntime: PickerRuntime = {
 export interface PickerCoreOptions {
   directory: string
   worktreeMode: WorktreeMode
-  permissionMode: "bypass" | "plan"
+  permissionMode: "bypass" | "manual" | "plan"
   acceptDevelopmentChannelRisk: true
   tools?: string[]
   strictMcpConfig?: boolean
@@ -106,6 +110,10 @@ export interface PickerTurnInput {
   bootstrap: string
   transcript: string
   prefixHash: string
+  /** Host-owned tools offered to this turn; omitted for ordinary Channel requests. */
+  hostTools?: HostToolSpec[]
+  /** Host enforcement policy for the offered tool catalog. */
+  hostToolChoice?: HostToolChoice
   signal: AbortSignal
   /**
    * Optional hook run once the worker is confirmed online and idle, just before
@@ -273,7 +281,7 @@ export function pickerRequestId(
 }
 
 export function terminal(record: RequestRecord): boolean {
-  return ["completed", "needs_input", "failed"].includes(record.phase)
+  return ["tool_call", "completed", "needs_input", "failed"].includes(record.phase)
 }
 
 export function finalText(record: RequestRecord): string {
@@ -292,7 +300,7 @@ export function finalText(record: RequestRecord): string {
     )
   }
   const reply = record.replies
-    .filter((item) => item.kind === "final" || item.kind === "question")
+    .filter((item) => item.kind === "final" || item.kind === "question" || item.kind === "tool")
     .at(-1)
   if (!reply) {
     throw new PickerError(
@@ -518,6 +526,8 @@ export async function admitTurn(
     try {
       record = await runtime.sendMessage(workerId, prompt, {
         requestId,
+        ...(input.hostTools ? { hostTools: input.hostTools } : {}),
+        ...(input.hostToolChoice !== undefined ? { hostToolChoice: input.hostToolChoice } : {}),
         ...(options.home ? { home: options.home } : {}),
         signal: input.signal,
         expectedGeneration: worker.generation,

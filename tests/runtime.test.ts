@@ -23,6 +23,15 @@ import {
   startupPromptAction,
   stopWorker,
 } from "../src/manager.js"
+import { canonicalToolCallEntry } from "../src/omp/tool-protocol.js"
+import {
+  type AdmittedTurn,
+  createCompletionPool,
+  defaultPickerRuntime,
+  digest,
+  type PickerCoreOptions,
+  type PickerRuntime,
+} from "../src/picker/core.js"
 import { appendHookEvent, eventFromHook } from "../src/runtime/events.js"
 import { withWorkerLock } from "../src/runtime/lock.js"
 import {
@@ -170,6 +179,104 @@ async function writeFakeLifecycleBinaries(home: string, killFailures: number) {
 }
 
 describe("private runtime state", () => {
+  test("completes and cursor-commits a durable host tool call", async () => {
+    const now = new Date().toISOString()
+    const generation = "tool-call-generation"
+    const workerId = "tool-call-picker"
+    const requestId = "tool-call-request"
+    const transcript = "User: Find the matching files."
+    const toolCall = {
+      id: "oc-67caa49e-e272-423c-b78d-33bd4cfb99ec",
+      name: "glob",
+      arguments: { pattern: "**/*.ts" },
+    }
+    const marker = canonicalToolCallEntry(toolCall)
+    const pending: RequestRecord = {
+      protocol_version: PROTOCOL_VERSION,
+      id: requestId,
+      text: "Find the matching files.",
+      phase: "working",
+      created_at: now,
+      updated_at: now,
+      replies: [],
+    }
+    const completed: RequestRecord = {
+      ...pending,
+      phase: "tool_call",
+      replies: [
+        {
+          kind: "tool",
+          text: marker,
+          created_at: now,
+          tool_call: toolCall,
+        },
+      ],
+    }
+    let committed: WorkerState["picker_cursor"]
+    let waits = 0
+    const runtime: PickerRuntime = {
+      ...defaultPickerRuntime,
+      async waitForRequest() {
+        waits++
+        return completed
+      },
+      async writePickerCursor(_id, _generation, cursor) {
+        committed = cursor
+        return true
+      },
+      async workerSnapshot(id) {
+        if (id !== workerId) return undefined
+        return {
+          protocol_version: PROTOCOL_VERSION,
+          generation,
+          id: workerId,
+          phase: "idle",
+          session_id: "tool-call-session",
+          tmux_session: workerId,
+          cwd: "/tmp",
+          original_cwd: "/tmp",
+          worktree: { mode: "current" },
+          created_at: now,
+          updated_at: now,
+          pending_permissions: [],
+          online: true,
+          recent_events: [],
+        }
+      },
+    }
+    const options: PickerCoreOptions = {
+      directory: "/tmp",
+      worktreeMode: "current",
+      permissionMode: "manual",
+      acceptDevelopmentChannelRisk: true,
+      waitSeconds: 1,
+    }
+    const turn: AdmittedTurn = {
+      workerId,
+      requestId,
+      model: "sonnet",
+      record: pending,
+      generation,
+      transcript,
+      prefixHash: digest(transcript, 64),
+      expectedCursor: null,
+      cursorAction: "commit",
+    }
+    const pool = createCompletionPool(options, runtime)
+    const lease = pool.acquire(turn)
+    try {
+      await expect(lease.result).resolves.toMatchObject({ record: completed, text: marker })
+      expect(waits).toBe(1)
+      expect(committed).toMatchObject({
+        transcript_hash: digest(`${transcript}\n\nAssistant: ${marker}`, 64),
+        last_request_id: requestId,
+      })
+    } finally {
+      lease.detach()
+      await pool.close()
+    }
+  })
+
   test("resolves an exact tmux name from a 3.7-compatible session listing", () => {
     const sessions = [
       "$0\topenclaude-picker-sonnet-primary-abc",
@@ -1453,6 +1560,60 @@ describe("private runtime state", () => {
         expectedGeneration: state.generation,
       }),
     ).rejects.toBe(reason)
+  })
+
+  test("returns a durable tool_call record through the offline request fallback", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-client-tool-call-"))
+    cleanup.push(home)
+    const now = new Date().toISOString()
+    const generation = "tool-call-fallback-generation"
+    const state: WorkerState = {
+      protocol_version: PROTOCOL_VERSION,
+      generation,
+      id: "client-tool-call",
+      phase: "offline",
+      session_id: crypto.randomUUID(),
+      tmux_session: "client-tool-call",
+      cwd: home,
+      original_cwd: home,
+      worktree: { mode: "current" },
+      created_at: now,
+      updated_at: now,
+      pending_permissions: [],
+    }
+    const toolCall = {
+      id: "oc-bc455411-bb91-4c43-824f-15089652962b",
+      name: "read",
+      arguments: { path: "README.md" },
+    }
+    const record: RequestRecord = {
+      protocol_version: PROTOCOL_VERSION,
+      id: "durable-tool-call",
+      text: "Read the project overview.",
+      phase: "tool_call",
+      created_at: now,
+      updated_at: now,
+      replies: [
+        {
+          kind: "tool",
+          text: canonicalToolCallEntry(toolCall),
+          created_at: now,
+          tool_call: toolCall,
+        },
+      ],
+    }
+    const paths = workerPaths(state.id, home)
+    await atomicWriteJson(paths.state, state)
+    await atomicWriteJson(join(paths.requests, `${record.id}.json`), record)
+
+    await expect(
+      waitForRequest(state.id, record.id, {
+        home,
+        expectedGeneration: generation,
+        timeoutMs: 500,
+        pollMs: 10,
+      }),
+    ).resolves.toEqual(record)
   })
 
   test("binds a connection token to the expected worker generation before transport", async () => {

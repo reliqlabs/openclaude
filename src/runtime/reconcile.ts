@@ -2,6 +2,7 @@ import type { ClaudeReply, RequestPhase, RequestRecord, WorkerState } from "../t
 import { readRecentEvents, readRequest, writeRequest } from "./state.js"
 
 const terminalPhase: Record<Exclude<ClaudeReply["kind"], "progress">, RequestPhase> = {
+  tool: "tool_call",
   final: "completed",
   question: "needs_input",
   error: "failed",
@@ -37,7 +38,9 @@ export function inferRequestPromptId(
     .toReversed()
     .find(
       (event) =>
-        event.hook_event_name === "PreToolUse" && event.tool_name === "mcp__openclaude__reply",
+        event.hook_event_name === "PreToolUse" &&
+        (event.tool_name === "mcp__openclaude__reply" ||
+          event.tool_name === "mcp__openclaude__omp_tool"),
     )
   return replyTool?.prompt_id ?? candidates[0]?.prompt_id
 }
@@ -111,7 +114,7 @@ export async function reconcileActiveRequestFromHooks(
         metadata: { fallback: "stop_hook" },
       })
       delete record.error
-    } else if (!["completed", "needs_input", "failed"].includes(record.phase)) {
+    } else if (!["tool_call", "completed", "needs_input", "failed"].includes(record.phase)) {
       record.phase = "failed"
       record.error = "missing_channel_reply"
       record.replies.push({

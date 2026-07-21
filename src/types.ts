@@ -10,9 +10,40 @@ export type WorkerPhase =
   | "offline"
   | "error"
 
-export type RequestPhase = "sent" | "working" | "finishing" | "completed" | "needs_input" | "failed"
+export type RequestPhase =
+  | "sent"
+  | "working"
+  | "finishing"
+  | "tool_call"
+  | "completed"
+  | "needs_input"
+  | "failed"
 
-export type ReplyKind = "progress" | "final" | "question" | "error"
+export type ReplyKind = "progress" | "tool" | "final" | "question" | "error"
+
+/** One host-owned tool offered to a Channel turn. */
+export interface HostToolSpec {
+  name: string
+  description?: string
+  input_schema: Record<string, unknown>
+}
+
+/** OMP's normalized provider tool-choice surface. */
+export type HostToolChoice =
+  | "auto"
+  | "none"
+  | "any"
+  | "required"
+  | { type: "tool"; name: string }
+  | { type: "function"; name: string }
+  | { type: "function"; function: { name: string } }
+
+/** A durable request for the host to execute one offered tool. */
+export interface HostToolCall {
+  id: string
+  name: string
+  arguments: Record<string, unknown>
+}
 
 export interface RateLimitWindow {
   used_percentage: number
@@ -124,6 +155,7 @@ export interface ClaudeReply {
   kind: ReplyKind
   text: string
   created_at: string
+  tool_call?: HostToolCall
   metadata?: Record<string, string>
 }
 
@@ -135,6 +167,8 @@ export interface RequestRecord {
   created_at: string
   updated_at: string
   replies: ClaudeReply[]
+  host_tools?: HostToolSpec[]
+  host_tool_choice?: HostToolChoice
   prompt_id?: string
   error?: string
 }

@@ -614,6 +614,173 @@ describe("Claude Channel bridge", () => {
     expect(offline.error).toBeUndefined()
   })
 
+  test("durably captures an offered OMP host tool and reconciles it as tool_call", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-host-tool-test-"))
+    cleanup.push(home)
+    const id = "host-tool"
+    const paths = workerPaths(id, home)
+    await ensurePrivateDir(paths.requests)
+    const now = new Date().toISOString()
+    const state: WorkerState = {
+      protocol_version: PROTOCOL_VERSION,
+      generation: crypto.randomUUID(),
+      id,
+      phase: "starting",
+      session_id: crypto.randomUUID(),
+      tmux_session: "test-host-tool",
+      cwd: home,
+      original_cwd: home,
+      worktree: { mode: "current" },
+      created_at: now,
+      updated_at: now,
+      pending_permissions: [],
+    }
+    await atomicWriteJson(paths.state, state)
+    await writePrivateText(paths.token, "host-tool-token\n")
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(
+        (entry): entry is [string, string] => entry[1] !== undefined,
+      ),
+    )
+    const client = new Client({ name: "openclaude-host-tool-test", version: "1.0.0" })
+    clients.push(client)
+    await client.connect(
+      new StdioClientTransport({
+        command: Bun.which("bun") ?? "bun",
+        args: [join(import.meta.dir, "..", "src", "channel.ts")],
+        env: {
+          ...env,
+          OPENCLAUDE_HOME: home,
+          OPENCLAUDE_WORKER_ID: id,
+          OPENCLAUDE_GENERATION: state.generation,
+          OPENCLAUDE_PERMISSION_RELAY: "0",
+          OPENCLAUDE_HOST_TOOL_CAPTURE: "1",
+        },
+        stderr: "pipe",
+      }),
+    )
+    expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(["reply", "omp_tool"])
+
+    const online = await eventually(async () => {
+      const latest = await readWorkerState(id, home)
+      return latest?.port ? latest : undefined
+    })
+    const endpoint = `http://127.0.0.1:${online.port}`
+    const headers = {
+      authorization: "Bearer host-tool-token",
+      "content-type": "application/json",
+    }
+    const malformed = await fetch(`${endpoint}/v1/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: "bad contract",
+        host_tools: [{ name: "read", input_schema: [] }],
+      }),
+    })
+    expect(malformed.status).toBe(400)
+
+    const response = await fetch(`${endpoint}/v1/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: "Use the required host tool",
+        request_id: "host-tool-turn",
+        host_tools: [
+          {
+            name: "read",
+            description: "Read one file",
+            input_schema: {
+              type: "object",
+              properties: { path: { type: "string" } },
+              required: ["path"],
+            },
+          },
+          { name: "grep", input_schema: { type: "object" } },
+        ],
+        host_tool_choice: { type: "tool", name: "read" },
+      }),
+    })
+    expect(response.status).toBe(202)
+    expect(await response.json()).toMatchObject({
+      id: "host-tool-turn",
+      host_tool_choice: { type: "tool", name: "read" },
+      host_tools: [{ name: "read" }, { name: "grep" }],
+    })
+
+    const prematureFinal = await client.callTool({
+      name: "reply",
+      arguments: { request_id: "host-tool-turn", kind: "final", text: "Skipped it." },
+    })
+    expect(prematureFinal.isError).toBe(true)
+    expect(prematureFinal.content).toContainEqual(
+      expect.objectContaining({ text: expect.stringContaining("requires a call") }),
+    )
+    const unoffered = await client.callTool({
+      name: "omp_tool",
+      arguments: { request_id: "host-tool-turn", name: "bash", arguments: {} },
+    })
+    expect(unoffered.isError).toBe(true)
+    const wrongNamedTool = await client.callTool({
+      name: "omp_tool",
+      arguments: { request_id: "host-tool-turn", name: "grep", arguments: {} },
+    })
+    expect(wrongNamedTool.isError).toBe(true)
+
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "PreToolUse",
+        session_id: state.session_id,
+        prompt_id: "prompt-host-tool",
+        tool_name: "mcp__openclaude__omp_tool",
+      }),
+      home,
+    )
+    const captured = await client.callTool({
+      name: "omp_tool",
+      arguments: {
+        request_id: "host-tool-turn",
+        name: "read",
+        arguments: { path: "README.md" },
+      },
+    })
+    expect(captured.isError).not.toBe(true)
+    const proposed = await readRequest(id, "host-tool-turn", home)
+    const toolReply = proposed?.replies.find((reply) => reply.kind === "tool")
+    expect(proposed).toMatchObject({ phase: "finishing", prompt_id: "prompt-host-tool" })
+    expect(toolReply).toMatchObject({
+      kind: "tool",
+      text: expect.stringContaining("[ran tool read args="),
+      tool_call: {
+        id: expect.stringMatching(/^oc-[0-9a-f-]{36}$/),
+        name: "read",
+        arguments: { path: "README.md" },
+      },
+    })
+    const duplicate = await client.callTool({
+      name: "omp_tool",
+      arguments: { request_id: "host-tool-turn", name: "read", arguments: {} },
+    })
+    expect(duplicate.isError).toBe(true)
+
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "Stop",
+        session_id: state.session_id,
+        prompt_id: "prompt-host-tool",
+      }),
+      home,
+    )
+    const terminal = await eventually(async () => {
+      const record = await readRequest(id, "host-tool-turn", home)
+      return record?.phase === "tool_call" ? record : undefined
+    })
+    expect(terminal.replies.filter((reply) => reply.kind === "tool")).toHaveLength(1)
+    expect(await readWorkerState(id, home)).toMatchObject({ phase: "idle" })
+  })
+
   test("fences malformed active-request bookkeeping when Channel closes", async () => {
     const home = await mkdtemp(join(tmpdir(), "openclaude-malformed-close-test-"))
     cleanup.push(home)

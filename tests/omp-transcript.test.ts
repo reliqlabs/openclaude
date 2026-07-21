@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { PiAssistantMessage, PiContext, PiMessage } from "../src/omp/pi-types.js"
+import { canonicalToolCallEntry } from "../src/omp/tool-protocol.js"
 import { extractOmpTurn } from "../src/omp/transcript.js"
 import { digest } from "../src/picker/core.js"
 
@@ -109,7 +110,7 @@ describe("omp transcript canonicalization", () => {
           assistant([{ type: "text", text: "Answer" }]),
         ]),
       ),
-    ).toThrow("newest omp message must be a user or developer turn")
+    ).toThrow("newest omp message must be a user, developer, or tool-result turn")
     expect(() =>
       extractOmpTurn(context([{ role: "user", content: [{ type: "image", data: "x" }] }])),
     ).toThrow("text turns only")
@@ -213,6 +214,31 @@ describe("omp transcript canonicalization", () => {
       ]),
     )
     expect(second.prefixHash).toBe(committed)
+  })
+
+  test("accepts tool-result continuations and matches the tool-call cursor entry", () => {
+    const first = extractOmpTurn(context([{ role: "user", content: "Read the manifest" }]))
+    const call = { id: "oc-call-1", name: "read", arguments: { path: "package.json" } }
+    const committed = digest(
+      `${first.transcript}\n\nAssistant: ${canonicalToolCallEntry(call)}`,
+      64,
+    )
+    const continuation = extractOmpTurn(
+      context([
+        { role: "user", content: "Read the manifest" },
+        assistant([{ type: "toolCall", ...call }]),
+        {
+          role: "toolResult",
+          toolCallId: call.id,
+          toolName: call.name,
+          content: [{ type: "text", text: '{"name":"@reliqlabs/openclaude"}' }],
+          isError: false,
+        },
+      ]),
+    )
+    expect(continuation.prefixHash).toBe(committed)
+    expect(continuation.latest).toContain("Tool result (read)")
+    expect(continuation.latest).toContain("@reliqlabs/openclaude")
   })
 
   test("history changes rotate the message key and prefix hash", () => {

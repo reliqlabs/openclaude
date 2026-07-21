@@ -23,6 +23,7 @@ A changelog entry describes a source milestone; it does not by itself assert tha
 - Rendered omp AGENTS/generic-rule/custom-system/WATCHDOG instructions and specialized-mode context are forwarded while stock host tool-loop boilerplate is replaced with the exact OpenClaude contract; unresolved `rule://` and `skill://` descriptions remain explicitly reference-only.
 - omp picker models now expose thinking-effort levels. The model registers as reasoning-capable with `low`/`medium`/`high`/`xhigh`/`max`, and the selected effort is generation-fenced and confirmed on the live Claude Code worker before dispatch. omp's "minimal" maps to Claude's `low`.
 - OMP ordinary turns use a manual, capture-only Claude worker with an explicitly empty native-tool set. No-tools and one-shot side turns use an isolated bounded lane with an empty host catalog, immediate text tool results resume the same worker in full, and historical results retain bounded previews plus identity digests.
+- OMP owned text-tool dialects now fail with an actionable native-transport diagnostic instead of silently hiding the structured catalog from OpenClaude.
 
 ### Security
 

@@ -136,7 +136,7 @@ function assertNativeToolTransport(context: PiContext): void {
   })
   if (!ownedDialect) return
   throw new PickerError(
-    "OpenClaude requires OMP's native tool transport; set tools.format to native (or auto-native) and unset PI_DIALECT",
+    "OpenClaude requires OMP's native tool transport; set tools.format to native (or auto when it resolves to native) and unset PI_DIALECT",
     409,
     "unsupported_tool_dialect",
   )

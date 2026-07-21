@@ -452,7 +452,14 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
     }
     await writeWorkerState(draft)
 
-    return { content: [{ type: "text", text: "Reply delivered to OpenCode" }] }
+    return {
+      content: [
+        {
+          type: "text",
+          text: captureHostTools ? "Reply delivered to OMP" : "Reply delivered to OpenCode",
+        },
+      ],
+    }
   }),
 )
 

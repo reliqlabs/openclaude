@@ -26,11 +26,13 @@ Remove prompts, replies, bearer tokens, credentials, filesystem paths that ident
 
 ## Bypass mode
 
-`permissionMode: "bypass"` and `--bypass-permissions` launch Claude with `--dangerously-skip-permissions`. Picker mode always uses that behavior because an OpenCode model provider cannot relay interactive Claude permission prompts.
+`permissionMode: "bypass"` and `--bypass-permissions` launch Claude with `--dangerously-skip-permissions`. OpenCode picker mode always uses that behavior because an OpenCode model provider cannot relay interactive Claude permission prompts.
 
-Picker mode supports only OpenCode's `build` agent. It rejects `plan`, background, and custom agent names because their tool restrictions cannot be enforced by a separate bypassed Claude Code process. A locally customized agent also cannot turn picker mode into a sandbox; the bypass warning and process-isolation boundary remain authoritative.
+OpenCode picker mode supports only OpenCode's `build` agent. It rejects `plan`, background, and custom agent names because their tool restrictions cannot be enforced by a separate bypassed Claude Code process. A locally customized agent also cannot turn OpenCode picker mode into a sandbox; the bypass warning and process-isolation boundary remain authoritative.
 
-The plugin permission option is shared with named workers. When picker mode forces a tuple to use bypass, any named worker auto-started from the same tuple inherits bypass unless its start explicitly selects a safer mode. Set `autoStart: false` when combining picker models with permissioned named workers.
+The OpenCode plugin permission option is shared with named workers. When OpenCode picker mode forces a tuple to use bypass, any named worker auto-started from the same tuple inherits bypass unless its start explicitly selects a safer mode. Set `autoStart: false` when combining picker models with permissioned named workers.
+
+The ordinary OMP picker has a different boundary: its Claude worker runs in `manual` mode with an explicitly empty native-tool set. Claude can only capture a tool request from the exact OMP catalog; OMP validates, approves, and executes that request. This avoids Claude permissions bypass, but it does not make OMP's tools or the operating-system account a sandbox. The separate OMP advisor path uses a fixed read-only Claude-native allowlist in `plan` mode.
 
 For untrusted repositories, prompts, dependencies, or MCP servers, bypass mode requires process isolation in a disposable container or VM. A suitable boundary has:
 

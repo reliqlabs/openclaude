@@ -7,6 +7,8 @@ import {
   workerSnapshot,
 } from "../client.js"
 import { startWorker, stopWorker } from "../manager.js"
+import { canonicalToolCallEntry } from "../omp/tool-protocol.js"
+import { MISSING_ACTIVE_REQUEST_ERROR } from "../runtime/reconcile.js"
 import { writePickerCursor } from "../runtime/state.js"
 import type {
   HostToolCall,
@@ -301,17 +303,15 @@ export function finalText(record: RequestRecord): string {
     )
   }
   if (record.phase === "tool_call") {
-    const reply = record.replies
-      .toReversed()
-      .find((item) => item.kind === "tool" && validHostToolCall(item.tool_call))
-    if (!reply) {
+    const toolCall = finalHostToolCall(record)
+    if (!toolCall) {
       throw new PickerError(
-        "Claude Code produced a malformed OMP tool-call reply",
+        "Claude Code produced a malformed OMP tool-call reply or violated its stored host-tool contract",
         502,
         "invalid_tool_call",
       )
     }
-    return reply.text
+    return record.replies.find((item) => item.kind === "tool")?.text ?? ""
   }
   const reply = record.replies
     .filter((item) => item.kind === "final" || item.kind === "question")
@@ -326,16 +326,74 @@ export function finalText(record: RequestRecord): string {
   return reply.text
 }
 
-function validHostToolCall(value: HostToolCall | undefined): value is HostToolCall {
-  return Boolean(
-    value &&
-      typeof value.id === "string" &&
-      value.id.length > 0 &&
-      typeof value.name === "string" &&
-      value.name.length > 0 &&
-      value.arguments &&
-      typeof value.arguments === "object" &&
-      !Array.isArray(value.arguments),
+export function finalHostToolCall(record: RequestRecord): HostToolCall | undefined {
+  if (record.phase !== "tool_call") return undefined
+  if (!Array.isArray(record.replies)) return undefined
+  const terminalReplies = record.replies.filter((item) => item?.kind !== "progress")
+  if (terminalReplies.length !== 1 || terminalReplies[0]?.kind !== "tool") return undefined
+  const reply = terminalReplies[0]
+  const toolCall = reply.tool_call
+  if (!validHostToolCall(toolCall) || !hostToolCallMatchesContract(record, toolCall)) {
+    return undefined
+  }
+  return reply.text === canonicalToolCallEntry(toolCall) ? toolCall : undefined
+}
+
+function validHostToolCall(value: unknown): value is HostToolCall {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false
+  const candidate = value as Partial<HostToolCall>
+  return (
+    typeof candidate.id === "string" &&
+    candidate.id.length > 0 &&
+    typeof candidate.name === "string" &&
+    candidate.name.length > 0 &&
+    Boolean(candidate.arguments) &&
+    typeof candidate.arguments === "object" &&
+    !Array.isArray(candidate.arguments)
+  )
+}
+
+function hostToolCallMatchesContract(record: RequestRecord, call: HostToolCall): boolean {
+  const tools: unknown = record.host_tools
+  if (!Array.isArray(tools) || tools.length === 0) return false
+  const names = new Set<string>()
+  for (const value of tools) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false
+    const tool = value as Record<string, unknown>
+    if (
+      typeof tool.name !== "string" ||
+      !tool.name ||
+      (tool.description !== undefined && typeof tool.description !== "string") ||
+      !tool.input_schema ||
+      typeof tool.input_schema !== "object" ||
+      Array.isArray(tool.input_schema) ||
+      names.has(tool.name)
+    ) {
+      return false
+    }
+    names.add(tool.name)
+  }
+  if (!names.has(call.name)) return false
+
+  const choice: unknown = record.host_tool_choice
+  if (choice === undefined || choice === "auto" || choice === "any" || choice === "required") {
+    return true
+  }
+  if (choice === "none" || !choice || typeof choice !== "object" || Array.isArray(choice)) {
+    return false
+  }
+  const candidate = choice as Record<string, unknown>
+  if (candidate.type === "tool") {
+    return typeof candidate.name === "string" && candidate.name === call.name
+  }
+  if (candidate.type !== "function") return false
+  if (typeof candidate.name === "string") return candidate.name === call.name
+  const nested = candidate.function
+  return (
+    Boolean(nested) &&
+    typeof nested === "object" &&
+    !Array.isArray(nested) &&
+    (nested as Record<string, unknown>).name === call.name
   )
 }
 
@@ -503,6 +561,17 @@ export async function admitTurn(
   )
   let worker = initial
   let startedFresh = false
+  if (
+    owner.kind === "omp_picker" &&
+    worker?.active_request_id &&
+    worker.error?.startsWith(`${MISSING_ACTIVE_REQUEST_ERROR}:`)
+  ) {
+    // A capture worker cannot repair a missing request. Fence its exact
+    // generation and rebuild from OMP's transcript instead of repeating the
+    // same busy response indefinitely.
+    worker = await launch("fresh", worker.generation)
+    startedFresh = true
+  }
   if (!worker?.online) {
     // A retained non-starting generation can still own a live tmux after its
     // Channel bridge crashes. Resume-without-replace deliberately refuses that
@@ -535,8 +604,9 @@ export async function admitTurn(
     !record &&
     (worker.active_request_id || worker.phase === "busy" || worker.phase === "waiting_permission")
   ) {
+    const diagnostic = worker.error ? `: ${worker.error}` : ""
     throw new PickerError(
-      `Claude worker ${workerId} is already handling ${worker.active_request_id ?? "another request"}`,
+      `Claude worker ${workerId} is already handling ${worker.active_request_id ?? "another request"}${diagnostic}`,
       409,
       "worker_busy",
     )

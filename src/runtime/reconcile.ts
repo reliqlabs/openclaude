@@ -2,6 +2,8 @@ import { hostChoiceRequiresTool, selectedHostTool } from "../omp/tool-protocol.j
 import type { ClaudeReply, RequestPhase, RequestRecord, WorkerState } from "../types.js"
 import { readRecentEvents, readRequest, writeRequest } from "./state.js"
 
+export const MISSING_ACTIVE_REQUEST_ERROR = "missing_active_request"
+
 const terminalPhase: Record<Exclude<ClaudeReply["kind"], "progress">, RequestPhase> = {
   tool: "tool_call",
   final: "completed",
@@ -46,6 +48,22 @@ export function inferRequestPromptId(
   return replyTool?.prompt_id ?? candidates[0]?.prompt_id
 }
 
+export function inferToolUsePromptId(
+  state: WorkerState,
+  record: RequestRecord,
+  events: Awaited<ReturnType<typeof readRecentEvents>>,
+  toolName: string,
+): string | undefined {
+  return events
+    .toReversed()
+    .find(
+      (event) =>
+        eventBelongsToRequest(event, state, record) &&
+        event.hook_event_name === "PreToolUse" &&
+        event.tool_name === toolName,
+    )?.prompt_id
+}
+
 /**
  * Reconcile a durable, prompt-correlated Stop/StopFailure event with the
  * active request. The caller must hold the worker lifecycle lock and persist
@@ -59,7 +77,12 @@ export async function reconcileActiveRequestFromHooks(
   const requestId = state.active_request_id
   if (!requestId) return false
   const record = await readRequest(state.id, requestId, home)
-  if (!record) return false
+  if (!record) {
+    state.pending_permissions = []
+    if (!options.preserveWorkerPhase) state.phase = "finishing"
+    state.error = `${MISSING_ACTIVE_REQUEST_ERROR}: durable request ${requestId} is missing; restart or stop this worker before sending another turn`
+    return true
+  }
 
   const events = await readRecentEvents(state.id, home, 100)
   const promptId = inferRequestPromptId(state, record, events)

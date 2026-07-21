@@ -30,7 +30,9 @@ import {
   createCompletionPool,
   defaultPickerRuntime,
   digest,
+  finalText,
   type PickerCoreOptions,
+  PickerError,
   type PickerRuntime,
 } from "../src/picker/core.js"
 import { appendHookEvent, eventFromHook } from "../src/runtime/events.js"
@@ -201,6 +203,8 @@ describe("private runtime state", () => {
       created_at: now,
       updated_at: now,
       replies: [],
+      host_tools: [{ name: "glob", input_schema: { type: "object" } }],
+      host_tool_choice: "auto",
     }
     const completed: RequestRecord = {
       ...pending,
@@ -279,6 +283,58 @@ describe("private runtime state", () => {
     }
   })
 
+  test("rejects malformed or ambiguous durable host-tool contracts as controlled errors", () => {
+    const now = new Date().toISOString()
+    const toolCall = {
+      id: "oc-contract-check",
+      name: "read",
+      arguments: { path: "README.md" },
+    }
+    const toolReply: RequestRecord["replies"][number] = {
+      kind: "tool",
+      text: canonicalToolCallEntry(toolCall),
+      tool_call: toolCall,
+      created_at: now,
+    }
+    const base: RequestRecord = {
+      protocol_version: PROTOCOL_VERSION,
+      id: "contract-check",
+      text: "Read the file",
+      phase: "tool_call",
+      created_at: now,
+      updated_at: now,
+      replies: [toolReply],
+      host_tools: [{ name: "read", input_schema: { type: "object" } }],
+      host_tool_choice: "auto",
+    }
+    const malformedChoice: RequestRecord = {
+      ...base,
+      host_tool_choice: {
+        type: "function",
+        function: null,
+      } as unknown as NonNullable<RequestRecord["host_tool_choice"]>,
+    }
+    const mixedTerminal: RequestRecord = {
+      ...base,
+      replies: [{ kind: "final", text: "Conflicting final", created_at: now }, toolReply],
+    }
+    const mismatchedMarker: RequestRecord = {
+      ...base,
+      replies: [{ ...toolReply, text: "[tampered tool marker]" }],
+    }
+
+    for (const record of [malformedChoice, mixedTerminal, mismatchedMarker]) {
+      try {
+        finalText(record)
+        throw new Error("expected finalText to reject the corrupt tool record")
+      } catch (error) {
+        expect(error).toBeInstanceOf(PickerError)
+        expect((error as PickerError).status).toBe(502)
+        expect((error as PickerError).code).toBe("invalid_tool_call")
+      }
+    }
+  })
+
   test("fails a required host-tool turn when Stop fallback contains only prose", async () => {
     const home = await mkdtemp(join(tmpdir(), "openclaude-required-tool-fallback-"))
     cleanup.push(home)
@@ -333,6 +389,42 @@ describe("private runtime state", () => {
     })
     expect(state.active_request_id).toBeUndefined()
     expect(state.phase).toBe("error")
+  })
+
+  test("fails closed with a durable diagnostic when an active request record is missing", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-missing-active-request-"))
+    cleanup.push(home)
+    const now = new Date().toISOString()
+    const state: WorkerState = {
+      protocol_version: PROTOCOL_VERSION,
+      generation: "missing-request-generation",
+      id: "missing-request-worker",
+      phase: "busy",
+      session_id: "missing-request-session",
+      tmux_session: "missing-request-worker",
+      cwd: home,
+      original_cwd: home,
+      worktree: { mode: "current" },
+      created_at: now,
+      updated_at: now,
+      active_request_id: "missing-request",
+      pending_permissions: [
+        {
+          request_id: "permission-a",
+          tool_name: "Bash",
+          description: "must be fenced",
+          input_preview: "echo unsafe",
+          created_at: now,
+        },
+      ],
+    }
+
+    expect(await reconcileActiveRequestFromHooks(state, home)).toBe(true)
+    expect(state.active_request_id).toBe("missing-request")
+    expect(state.phase).toBe("finishing")
+    expect(state.pending_permissions).toEqual([])
+    expect(state.error).toContain("missing_active_request")
+    expect(state.error).toContain("restart or stop")
   })
 
   test("resolves an exact tmux name from a 3.7-compatible session listing", () => {
@@ -714,6 +806,10 @@ describe("private runtime state", () => {
     activeRecord.replies.push({ kind: "final", text: "Done", created_at: now })
     await atomicWriteJson(activeRecordPath, activeRecord)
     expect(await invoke(state.generation)).toContain('"permissionDecision":"deny"')
+    expect(await invoke(state.generation, "mcp__openclaude__omp_tool")).toBe("")
+    expect(await invoke(state.generation, "mcp__project__openclaude__omp_tool")).toContain(
+      '"permissionDecision":"deny"',
+    )
     expect(await readWorkerState(state.id, home)).toMatchObject({
       phase: "finishing",
       pending_permissions: [],
@@ -1371,7 +1467,7 @@ describe("private runtime state", () => {
     expect(result.totalNewSessions).toBe(1)
   })
 
-  test("clears malformed active-request bookkeeping after containing tmux", async () => {
+  test("clears malformed or missing active-request bookkeeping after containing tmux", async () => {
     const home = await mkdtemp(join(tmpdir(), "openclaude-malformed-shutdown-test-"))
     cleanup.push(home)
     const { bin, tmuxMarker, tmuxCalls, tmuxArgs, tmuxKillFailures } =
@@ -1419,6 +1515,9 @@ describe("private runtime state", () => {
       restartedGeneration: string
       afterRestartGeneration: string
       afterFinalPendingGeneration?: string
+      afterFinalPhase: string
+      afterFinalActiveRequest?: string
+      afterFinalDiagnostic?: string
     }
     expect(result.firstError).toBeUndefined()
     expect(result.markerAfterFirst).toBe(false)
@@ -1429,6 +1528,9 @@ describe("private runtime state", () => {
     expect(result.restartedGeneration).toBe(result.afterRestartGeneration)
     expect(result.restartedGeneration).not.toBe(result.originalGeneration)
     expect(result.afterFinalPendingGeneration).toBeUndefined()
+    expect(result.afterFinalPhase).toBe("offline")
+    expect(result.afterFinalActiveRequest).toBeUndefined()
+    expect(result.afterFinalDiagnostic).toContain("missing_active_request")
   })
 
   test("reconciles a durable terminal Stop before manager shutdown cleanup", async () => {

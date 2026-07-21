@@ -42,8 +42,16 @@ export function canonicalToolCallEntry(call: HostToolCall): string {
 
 export function selectedHostTool(choice: HostToolChoice | undefined): string | undefined {
   if (!choice || typeof choice === "string") return undefined
-  if (choice.type === "tool") return choice.name
-  return "function" in choice ? choice.function.name : choice.name
+  const candidate = choice as unknown as Record<string, unknown>
+  if (candidate.type === "tool") {
+    return typeof candidate.name === "string" ? candidate.name : undefined
+  }
+  if (candidate.type !== "function") return undefined
+  if (typeof candidate.name === "string") return candidate.name
+  const nested = candidate.function
+  if (!nested || typeof nested !== "object" || Array.isArray(nested)) return undefined
+  const nestedName = (nested as Record<string, unknown>).name
+  return typeof nestedName === "string" ? nestedName : undefined
 }
 
 export function hostChoiceRequiresTool(choice: HostToolChoice | undefined): boolean {

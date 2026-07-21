@@ -90,7 +90,9 @@ async function main(): Promise<void> {
       { timeoutMs: 8_000 },
     )
 
-    const isReply = input.tool_name === "mcp__openclaude__reply"
+    const isChannelCaptureTool =
+      input.tool_name === "mcp__openclaude__reply" ||
+      input.tool_name === "mcp__openclaude__omp_tool"
     if (isPreTool && status === "stale") {
       deny(
         "This OpenClaude worker generation is no longer current. Native tool execution is fenced until the current worker accepts a new turn.",
@@ -99,7 +101,7 @@ async function main(): Promise<void> {
       deny(
         "OpenClaude has no active request for this worker generation. Native tool execution is denied until a new turn is durably admitted.",
       )
-    } else if (isPreTool && status === "finishing" && !isReply) {
+    } else if (isPreTool && status === "finishing" && !isChannelCaptureTool) {
       deny(
         "This OpenClaude turn already submitted a terminal reply and is waiting for Claude's Stop hook. Start further work in the next turn.",
       )

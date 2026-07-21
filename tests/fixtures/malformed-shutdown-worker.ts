@@ -58,6 +58,9 @@ const restarted = await startWorker({
   expectedPreviousGeneration: afterFirst.generation,
 })
 const afterRestart = JSON.parse(await readFile(paths.state, "utf8")) as WorkerState
+afterRestart.phase = "busy"
+afterRestart.active_request_id = "missing-request-after-restart"
+await atomicWriteJson(paths.state, afterRestart)
 await stopWorker(id, home, restarted.generation)
 const afterFinalStop = JSON.parse(await readFile(paths.state, "utf8")) as WorkerState
 
@@ -73,5 +76,8 @@ console.log(
     restartedGeneration: restarted.generation,
     afterRestartGeneration: afterRestart.generation,
     afterFinalPendingGeneration: afterFinalStop.pending_shutdown?.generation,
+    afterFinalPhase: afterFinalStop.phase,
+    afterFinalActiveRequest: afterFinalStop.active_request_id,
+    afterFinalDiagnostic: afterFinalStop.error,
   }),
 )

@@ -3,6 +3,7 @@ import type { ClaudeEffort } from "../src/manager.js"
 import type { PiAssistantMessage, PiAssistantMessageEvent, PiContext } from "../src/omp/pi-types.js"
 import { createOmpPickerProvider, type OmpPickerProvider } from "../src/omp/provider.js"
 import { digest, pickerWorkerId } from "../src/picker/core.js"
+import { MISSING_ACTIVE_REQUEST_ERROR } from "../src/runtime/reconcile.js"
 import { FakePickerRuntime, snapshot } from "./fake-picker-runtime.js"
 
 const providers: OmpPickerProvider[] = []
@@ -378,6 +379,50 @@ describe("OpenClaude omp picker provider", () => {
     expect(runtime.sends).toHaveLength(1)
   })
 
+  test("fresh-recovers an owned worker whose active request record disappeared", async () => {
+    const runtime = new FakePickerRuntime()
+    const provider = makeProvider(runtime)
+    const id = pickerWorkerId("/repo", "ses-missing-record", "sonnet")
+    const missing = snapshot({
+      id,
+      cwd: "/repo",
+      worktreeMode: "current",
+      model: "sonnet",
+      permissionMode: "manual",
+      tools: [],
+      strictMcpConfig: true,
+      settingSources: [],
+      disableAutoMemory: true,
+      owner: {
+        kind: "omp_picker",
+        provider_id: provider.providerId,
+        session_id: "ses-missing-record",
+        agent: "primary",
+        model: "sonnet",
+      },
+    })
+    missing.phase = "finishing"
+    missing.active_request_id = "missing-request"
+    missing.error = `${MISSING_ACTIVE_REQUEST_ERROR}: durable request missing-request is missing`
+    runtime.workers.set(id, missing)
+
+    const { message } = await runTurn(
+      provider,
+      { messages: [{ role: "user", content: "Recover and continue" }] },
+      { sessionId: "ses-missing-record" },
+    )
+
+    expect(message.stopReason).toBe("stop")
+    expect(runtime.starts).toHaveLength(1)
+    expect(runtime.starts[0]).toMatchObject({
+      id,
+      resume: false,
+      replace: true,
+      expectedPreviousGeneration: missing.generation,
+    })
+    expect(runtime.sends).toHaveLength(1)
+  })
+
   test("reuses one bounded runtime slot across sequential one-shot side ids", async () => {
     const runtime = new FakePickerRuntime()
     const provider = makeProvider(runtime)
@@ -524,6 +569,25 @@ describe("OpenClaude omp picker provider", () => {
     expect(message.stopReason).toBe("error")
     expect(message.errorStatus).toBe(502)
     expect(message.errorMessage).toContain("malformed OMP tool-call reply")
+  })
+
+  test("fails closed when a durable tool call violates the stored catalog", async () => {
+    const runtime = new FakePickerRuntime()
+    runtime.outcome = "tool"
+    runtime.toolCall = {
+      id: "oc-unoffered",
+      name: "bash",
+      arguments: { command: "echo unsafe" },
+    }
+    const provider = makeProvider(runtime)
+    const { message } = await runTurn(provider, {
+      messages: [{ role: "user", content: "Read the manifest" }],
+      tools: [{ name: "read", parameters: { type: "object" } }],
+    })
+
+    expect(message.stopReason).toBe("error")
+    expect(message.errorStatus).toBe(502)
+    expect(message.errorMessage).toContain("stored host-tool contract")
   })
 
   test("continues the same Claude worker after OMP executes a captured tool call", async () => {

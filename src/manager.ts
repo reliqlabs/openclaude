@@ -15,7 +15,10 @@ import {
   workerPaths,
   writePrivateText,
 } from "./runtime/paths.js"
-import { reconcileActiveRequestFromHooks } from "./runtime/reconcile.js"
+import {
+  MISSING_ACTIVE_REQUEST_ERROR,
+  reconcileActiveRequestFromHooks,
+} from "./runtime/reconcile.js"
 import {
   readRequest,
   readStatus,
@@ -517,11 +520,16 @@ async function failActiveRequest(
   const activeRequestId = state.active_request_id
   let request: RequestRecord | undefined
   try {
-    if (
-      await reconcileActiveRequestFromHooks(state, home, {
-        preserveWorkerPhase: true,
-      })
-    ) {
+    const reconciled = await reconcileActiveRequestFromHooks(state, home, {
+      preserveWorkerPhase: true,
+    })
+    if (reconciled) {
+      // A live Channel retains a missing-record pointer as a fail-closed
+      // diagnostic. Retirement is the explicit recovery path, so clear that
+      // otherwise-unrepairable pointer while preserving the durable error.
+      if (state.error?.startsWith(`${MISSING_ACTIVE_REQUEST_ERROR}:`)) {
+        delete state.active_request_id
+      }
       return
     }
     request = await readRequest(state.id, activeRequestId, home)

@@ -749,6 +749,228 @@ describe("Claude Channel bridge", () => {
     })
     expect(malformed.status).toBe(400)
 
+    const automatic = await fetch(`${endpoint}/v1/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: "Use a tool if it helps",
+        request_id: "automatic-tool-race",
+        host_tools: [{ name: "read", input_schema: { type: "object" } }],
+        host_tool_choice: "auto",
+      }),
+    })
+    expect(automatic.status).toBe(202)
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "PreToolUse",
+        session_id: state.session_id,
+        prompt_id: "prompt-automatic-tool",
+        tool_name: "mcp__openclaude__reply",
+      }),
+      home,
+    )
+    const provisionalFinal = await client.callTool({
+      name: "reply",
+      arguments: {
+        request_id: "automatic-tool-race",
+        kind: "final",
+        text: "I can answer without it.",
+      },
+    })
+    expect(provisionalFinal.isError).not.toBe(true)
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "PreToolUse",
+        session_id: state.session_id,
+        prompt_id: "prompt-automatic-tool",
+        tool_name: "mcp__openclaude__omp_tool",
+      }),
+      home,
+    )
+    const winningTool = await client.callTool({
+      name: "omp_tool",
+      arguments: {
+        request_id: "automatic-tool-race",
+        name: "read",
+        arguments: { path: "README.md" },
+      },
+    })
+    expect(winningTool.isError).not.toBe(true)
+    expect(await readRequest(id, "automatic-tool-race", home)).toMatchObject({
+      phase: "finishing",
+      replies: [{ kind: "tool", tool_call: { name: "read" } }],
+    })
+    const losingDuplicateFinal = await client.callTool({
+      name: "reply",
+      arguments: {
+        request_id: "automatic-tool-race",
+        kind: "final",
+        text: "This must not replace the tool.",
+      },
+    })
+    expect(losingDuplicateFinal.isError).toBe(true)
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "Stop",
+        session_id: state.session_id,
+        prompt_id: "prompt-automatic-tool",
+      }),
+      home,
+    )
+    await eventually(async () => {
+      const record = await readRequest(id, "automatic-tool-race", home)
+      return record?.phase === "tool_call" ? record : undefined
+    })
+
+    const mismatched = await fetch(`${endpoint}/v1/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: "Do not cross prompt boundaries",
+        request_id: "mismatched-tool-prompt",
+        host_tools: [{ name: "read", input_schema: { type: "object" } }],
+        host_tool_choice: "auto",
+      }),
+    })
+    expect(mismatched.status).toBe(202)
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "PreToolUse",
+        session_id: state.session_id,
+        prompt_id: "prompt-original-final",
+        tool_name: "mcp__openclaude__reply",
+      }),
+      home,
+    )
+    expect(
+      (
+        await client.callTool({
+          name: "reply",
+          arguments: {
+            request_id: "mismatched-tool-prompt",
+            kind: "final",
+            text: "Keep this answer.",
+          },
+        })
+      ).isError,
+    ).not.toBe(true)
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "PreToolUse",
+        session_id: state.session_id,
+        prompt_id: "prompt-different-tool",
+        tool_name: "mcp__openclaude__omp_tool",
+      }),
+      home,
+    )
+    const mismatchedTool = await client.callTool({
+      name: "omp_tool",
+      arguments: {
+        request_id: "mismatched-tool-prompt",
+        name: "read",
+        arguments: { path: "SECURITY.md" },
+      },
+    })
+    expect(mismatchedTool.isError).toBe(true)
+    expect(await readRequest(id, "mismatched-tool-prompt", home)).toMatchObject({
+      phase: "finishing",
+      prompt_id: "prompt-original-final",
+      replies: [{ kind: "final", text: "Keep this answer." }],
+    })
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "Stop",
+        session_id: state.session_id,
+        prompt_id: "prompt-original-final",
+      }),
+      home,
+    )
+    const replyAfterStop = await client.callTool({
+      name: "reply",
+      arguments: {
+        request_id: "mismatched-tool-prompt",
+        kind: "progress",
+        text: "Too late",
+      },
+    })
+    expect(replyAfterStop.isError).toBe(true)
+    expect(await readRequest(id, "mismatched-tool-prompt", home)).toMatchObject({
+      phase: "completed",
+      replies: [{ kind: "final", text: "Keep this answer." }],
+    })
+
+    const stoppedBeforeTool = await fetch(`${endpoint}/v1/messages`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: "Reject tools after Stop",
+        request_id: "stopped-before-tool",
+        host_tools: [{ name: "read", input_schema: { type: "object" } }],
+        host_tool_choice: "auto",
+      }),
+    })
+    expect(stoppedBeforeTool.status).toBe(202)
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "PreToolUse",
+        session_id: state.session_id,
+        prompt_id: "prompt-stopped-before-tool",
+        tool_name: "mcp__openclaude__reply",
+      }),
+      home,
+    )
+    expect(
+      (
+        await client.callTool({
+          name: "reply",
+          arguments: {
+            request_id: "stopped-before-tool",
+            kind: "final",
+            text: "Already complete.",
+          },
+        })
+      ).isError,
+    ).not.toBe(true)
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "Stop",
+        session_id: state.session_id,
+        prompt_id: "prompt-stopped-before-tool",
+      }),
+      home,
+    )
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "PreToolUse",
+        session_id: state.session_id,
+        prompt_id: "prompt-stopped-before-tool",
+        tool_name: "mcp__openclaude__omp_tool",
+      }),
+      home,
+    )
+    const toolAfterStop = await client.callTool({
+      name: "omp_tool",
+      arguments: {
+        request_id: "stopped-before-tool",
+        name: "read",
+        arguments: { path: "README.md" },
+      },
+    })
+    expect(toolAfterStop.isError).toBe(true)
+    expect(await readRequest(id, "stopped-before-tool", home)).toMatchObject({
+      phase: "completed",
+      replies: [{ kind: "final", text: "Already complete." }],
+    })
+
     const response = await fetch(`${endpoint}/v1/messages`, {
       method: "POST",
       headers,
@@ -850,6 +1072,11 @@ describe("Claude Channel bridge", () => {
       arguments: { request_id: "host-tool-turn", name: "read", arguments: {} },
     })
     expect(duplicate.isError).toBe(true)
+    const duplicateReply = await client.callTool({
+      name: "reply",
+      arguments: { request_id: "host-tool-turn", kind: "error", text: "Too late" },
+    })
+    expect(duplicateReply.isError).toBe(true)
 
     await appendHookEvent(
       id,

@@ -13,7 +13,11 @@ import {
 } from "./omp/tool-protocol.js"
 import { withWorkerLock } from "./runtime/lock.js"
 import { workerPaths } from "./runtime/paths.js"
-import { inferRequestPromptId, reconcileActiveRequestFromHooks } from "./runtime/reconcile.js"
+import {
+  inferRequestPromptId,
+  inferToolUsePromptId,
+  reconcileActiveRequestFromHooks,
+} from "./runtime/reconcile.js"
 import {
   readRecentEvents,
   readRequest,
@@ -263,6 +267,21 @@ async function reconcileBeforePermission(draft: WorkerState): Promise<boolean> {
   }
 }
 
+async function reconcileBeforeChannelCall(draft: WorkerState): Promise<string | undefined> {
+  try {
+    if (!(await reconcileActiveRequestFromHooks(draft))) return undefined
+    await writeWorkerState(draft)
+    return draft.error ?? "The active request already ended before this Channel call"
+  } catch (error) {
+    if (!draft.active_request_id) throw error
+    draft.pending_permissions = []
+    draft.phase = "finishing"
+    draft.error = `Channel call blocked because active request reconciliation failed: ${error instanceof Error ? error.message : String(error)}`
+    await writeWorkerState(draft)
+    return draft.error
+  }
+}
+
 mcp.setRequestHandler(CallToolRequestSchema, (request) =>
   withCurrentGeneration(async (draft) => {
     if (request.params.name === "omp_tool") {
@@ -280,12 +299,29 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
       ) {
         return toolResultError("request_id, offered name, and object arguments are required")
       }
+      const reconciliationError = await reconcileBeforeChannelCall(draft)
+      if (reconciliationError) return toolResultError(reconciliationError)
       if (draft.active_request_id !== requestId) {
         return toolResultError(`Request is not the active turn: ${requestId}`)
       }
       const record = await readRequest(workerId, requestId)
       if (!record) return toolResultError(`Unknown or stale OpenClaude request: ${requestId}`)
-      if (requestIsTerminal(record)) {
+      const recentEvents = await readRecentEvents(workerId, undefined, 100)
+      const toolPromptId = inferToolUsePromptId(
+        draft,
+        record,
+        recentEvents,
+        "mcp__openclaude__omp_tool",
+      )
+      const terminalReplies = record.replies.filter(isTerminalReply)
+      const replaceableAutomaticReply =
+        record.phase === "finishing" &&
+        record.host_tool_choice === "auto" &&
+        terminalReplies.length === 1 &&
+        (terminalReplies[0]?.kind === "final" || terminalReplies[0]?.kind === "question") &&
+        Boolean(record.prompt_id) &&
+        toolPromptId === record.prompt_id
+      if (requestIsTerminal(record) && !replaceableAutomaticReply) {
         draft.pending_permissions = []
         draft.phase = "finishing"
         await writeWorkerState(draft)
@@ -322,11 +358,20 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
         name,
         arguments: structuredClone(toolArguments as Record<string, unknown>),
       }
-      const promptId = inferRequestPromptId(
-        draft,
-        record,
-        await readRecentEvents(workerId, undefined, 100),
-      )
+      if (replaceableAutomaticReply) {
+        // Claude can issue Channel tools in one parallel batch. If an
+        // automatic turn races a prose completion against a valid host-tool
+        // request, make the executable request win regardless of arrival
+        // order. A correlated Stop has not happened yet because the active
+        // lease is still held.
+        const superseded = terminalReplies[0]
+        record.replies = record.replies.filter((reply) => reply !== superseded)
+        delete record.error
+      }
+      const promptId = toolPromptId ?? inferRequestPromptId(draft, record, recentEvents)
+      if (record.prompt_id && toolPromptId && record.prompt_id !== toolPromptId) {
+        return toolResultError("Host tool request belongs to a different Claude prompt")
+      }
       if (promptId) record.prompt_id = promptId
       record.replies.push({
         kind: "tool",
@@ -366,6 +411,9 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
       }
     }
 
+    const reconciliationError = await reconcileBeforeChannelCall(draft)
+    if (reconciliationError) return toolResultError(reconciliationError)
+
     if (draft.active_request_id !== requestId) {
       return {
         isError: true,
@@ -393,9 +441,7 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
       draft.pending_permissions = []
       draft.phase = "finishing"
       await writeWorkerState(draft)
-      return {
-        content: [{ type: "text", text: `Request already has a terminal reply: ${record.phase}` }],
-      }
+      return toolResultError(`Request already has a terminal reply: ${record.phase}`)
     }
 
     if (
@@ -428,11 +474,17 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
       created_at: new Date().toISOString(),
       ...(metadata && Object.keys(metadata).length ? { metadata } : {}),
     }
-    const promptId = inferRequestPromptId(
+    const recentEvents = await readRecentEvents(workerId, undefined, 100)
+    const replyPromptId = inferToolUsePromptId(
       draft,
       record,
-      await readRecentEvents(workerId, undefined, 100),
+      recentEvents,
+      "mcp__openclaude__reply",
     )
+    if (record.prompt_id && replyPromptId && record.prompt_id !== replyPromptId) {
+      return toolResultError("Channel reply belongs to a different Claude prompt")
+    }
+    const promptId = replyPromptId ?? inferRequestPromptId(draft, record, recentEvents)
     if (promptId) record.prompt_id = promptId
     record.replies.push(reply)
     // A terminal reply is not observable completion until Claude emits the

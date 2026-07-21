@@ -5,6 +5,7 @@ import {
   createPickerSession,
   defaultPickerRuntime,
   digest,
+  finalHostToolCall,
   mappedError,
   PICKER_MODELS,
   PickerError,
@@ -695,9 +696,7 @@ export function createOmpPickerProvider(options: OmpPickerOptions): OmpPickerPro
               settled = true
               stopPolling()
               emitter.progress(completion.record)
-              const toolCall = completion.record.replies
-                .toReversed()
-                .find((reply) => reply.kind === "tool")?.tool_call
+              const toolCall = finalHostToolCall(completion.record)
               if (toolCall) {
                 emitter.toolCall(
                   toolCall.name,

@@ -170,6 +170,17 @@ interface UnavailableTmuxSession {
 
 type TmuxSessionOwnership = OwnedTmuxSession | UnavailableTmuxSession
 
+/** Resolve an immutable tmux session id from a formatted session listing. */
+export function exactTmuxSessionId(sessions: string, name: string): string | undefined {
+  for (const line of sessions.split("\n")) {
+    const separator = line.indexOf("\t")
+    if (separator <= 0 || line.slice(separator + 1) !== name) continue
+    const id = line.slice(0, separator)
+    if (id.startsWith("$") && id.length > 1) return id
+  }
+  return undefined
+}
+
 function tmuxEnvironmentValue(environment: string, name: string): string | undefined {
   const prefix = `${name}=`
   return environment
@@ -213,7 +224,7 @@ async function ownedTmuxSession(
   expected: { id: string; generation: string; home?: string },
 ): Promise<TmuxSessionOwnership> {
   const tmux = executable("tmux")
-  let target: string
+  let target: string | undefined
   try {
     target = (
       await run([tmux, "display-message", "-p", "-t", `=${name}`, "#{session_id}"])
@@ -224,7 +235,23 @@ async function ownedTmuxSession(
     }
     throw error
   }
-  if (!target) throw new Error(`tmux returned no session id for ${name}`)
+  if (!target) {
+    // tmux 3.7 accepts the documented exact-name `=name` target but renders an
+    // empty `#{session_id}`. Resolve the name from a complete listing instead,
+    // then use only that immutable id for every ownership-sensitive action.
+    try {
+      target = exactTmuxSessionId(
+        (await run([tmux, "list-sessions", "-F", "#{session_id}\t#{session_name}"])).stdout,
+        name,
+      )
+    } catch (error) {
+      if (error instanceof Error && tmuxSessionIsMissing(error.message)) {
+        return { status: "missing" }
+      }
+      throw error
+    }
+  }
+  if (!target) return { status: "missing" }
 
   let environment: string
   try {

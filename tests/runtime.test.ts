@@ -12,6 +12,7 @@ import {
   assertExpectedPreviousGeneration,
   assertResumeCompatible,
   claudeToolsArguments,
+  exactTmuxSessionId,
   isSupportedClaudeVersion,
   isSupportedOmpVersion,
   isSupportedOpenCodeVersion,
@@ -169,6 +170,17 @@ async function writeFakeLifecycleBinaries(home: string, killFailures: number) {
 }
 
 describe("private runtime state", () => {
+  test("resolves an exact tmux name from a 3.7-compatible session listing", () => {
+    const sessions = [
+      "$0\topenclaude-picker-sonnet-primary-abc",
+      "$1\topenclaude-picker-sonnet-primary-abcdef",
+      "$2\tother",
+    ].join("\n")
+    expect(exactTmuxSessionId(sessions, "openclaude-picker-sonnet-primary-abc")).toBe("$0")
+    expect(exactTmuxSessionId(sessions, "openclaude-picker-sonnet-primary-ab")).toBeUndefined()
+    expect(exactTmuxSessionId("not-an-id\tother", "other")).toBeUndefined()
+  })
+
   test("enforces the Claude version needed for hooks and customization isolation", () => {
     expect(isSupportedClaudeVersion("2.1.210 (Claude Code)")).toBe(false)
     expect(isSupportedClaudeVersion("2.1.211 (Claude Code)")).toBe(true)

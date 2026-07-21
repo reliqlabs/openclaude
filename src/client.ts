@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises"
 import { workerPaths } from "./runtime/paths.js"
 import { listWorkerSnapshots, readRequest, workerSnapshot } from "./runtime/state.js"
+import { MAX_CHANNEL_REQUEST_BODY_BYTES, utf8ByteLength } from "./transport-limits.js"
 import type { HostToolChoice, HostToolSpec, RequestRecord, WorkerSnapshot } from "./types.js"
 
 export class OpenClaudeHttpError extends Error {
@@ -116,19 +117,27 @@ export async function sendMessage(
     hostToolChoice?: HostToolChoice
   } = {},
 ): Promise<RequestRecord> {
+  const body = JSON.stringify({
+    text,
+    ...(options.requestId ? { request_id: options.requestId } : {}),
+    ...(options.hostTools ? { host_tools: options.hostTools } : {}),
+    ...(options.hostToolChoice !== undefined ? { host_tool_choice: options.hostToolChoice } : {}),
+  })
+  const bodyBytes = utf8ByteLength(body)
+  if (bodyBytes > MAX_CHANNEL_REQUEST_BODY_BYTES) {
+    const message = `Request body is ${bodyBytes} bytes after JSON encoding and exceeds the ${MAX_CHANNEL_REQUEST_BODY_BYTES}-byte Channel limit`
+    throw new OpenClaudeHttpError(message, 413, {
+      error: message,
+      actual_bytes: bodyBytes,
+      limit_bytes: MAX_CHANNEL_REQUEST_BODY_BYTES,
+    })
+  }
   return api<RequestRecord>(
     workerId,
     "/v1/messages",
     {
       method: "POST",
-      body: JSON.stringify({
-        text,
-        ...(options.requestId ? { request_id: options.requestId } : {}),
-        ...(options.hostTools ? { host_tools: options.hostTools } : {}),
-        ...(options.hostToolChoice !== undefined
-          ? { host_tool_choice: options.hostToolChoice }
-          : {}),
-      }),
+      body,
       ...(options.signal ? { signal: options.signal } : {}),
     },
     options.home,

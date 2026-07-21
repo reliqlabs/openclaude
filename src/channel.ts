@@ -23,6 +23,11 @@ import {
   writeWorkerState,
 } from "./runtime/state.js"
 import {
+  MAX_CHANNEL_REQUEST_BODY_BYTES,
+  MAX_HOST_TOOL_ARGUMENT_BYTES,
+  utf8ByteLength,
+} from "./transport-limits.js"
+import {
   type ClaudeReply,
   type HostToolCall,
   type HostToolChoice,
@@ -88,6 +93,10 @@ function updateState(mutator: (draft: WorkerState) => void): Promise<void> {
   return writeChain
 }
 
+const channelInstructions = captureHostTools
+  ? 'OMP sends work through <channel source="openclaude" request_id="..."> events. Treat each event as a user turn. Claude-native tools are disabled for this capture worker, and only one request is active at a time. Use mcp__openclaude__reply with the exact request_id for progress, a question, an error, or the final response. To request a host tool instead, use mcp__openclaude__omp_tool with one exact offered name and arguments object, then stop without calling reply. OMP remains responsible for validation, approval, execution, and returning the result. Do not use AskUserQuestion for remote questions, and never invent or reuse a request_id.'
+  : 'OpenCode sends work through <channel source="openclaude" request_id="..."> events. Treat each event as a user turn and work agentically with your normal Claude Code tools. Only one request is active at a time. Anything OpenCode should see must be sent through mcp__openclaude__reply using the exact request_id. You may send progress updates. When the turn is done, call reply exactly once with kind=final. If you need user input, call it with kind=question and stop. On failure call it with kind=error. Do not use AskUserQuestion for remote questions, and never invent or reuse a request_id.'
+
 const mcp = new Server(
   { name: "openclaude", version: packageMetadata.version },
   {
@@ -98,21 +107,20 @@ const mcp = new Server(
       },
       tools: {},
     },
-    instructions:
-      'OpenCode sends work through <channel source="openclaude" request_id="..."> events. ' +
-      "Treat each event as a user turn and work agentically with your normal Claude Code tools. " +
-      "Only one request is active at a time. Anything OpenCode should see must be sent through " +
-      "mcp__openclaude__reply using the exact request_id. You may send progress updates. When the " +
-      "turn is done, call reply exactly once with kind=final. If you need user input, call it with " +
-      "kind=question and stop. On failure call it with kind=error. Do not use AskUserQuestion for " +
-      "remote questions, and never invent or reuse a request_id." +
-      (captureHostTools
-        ? " For an OMP picker request, use mcp__openclaude__omp_tool to return an offered host tool call instead of pretending to execute it. A successful omp_tool call ends the turn; do not call reply afterward."
-        : ""),
+    instructions: channelInstructions,
   },
 )
 
 class NotificationTimeoutError extends Error {}
+
+class ChannelHttpError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+  ) {
+    super(message)
+  }
+}
 
 function queueNotification(notification: Parameters<typeof mcp.notification>[0]): Promise<void> {
   const sent = mcp.notification(notification)
@@ -153,8 +161,9 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
     {
       name: "reply",
-      description:
-        "Send progress, a question, an error, or the final response back to the active OpenCode request. Anything the remote user should see must use this tool.",
+      description: captureHostTools
+        ? "Send progress, a question, an error, or the final response for the active OMP turn. Use omp_tool instead when requesting an offered host tool."
+        : "Send progress, a question, an error, or the final response back to the active OpenCode request. Anything the remote user should see must use this tool.",
       inputSchema: {
         type: "object",
         properties: {
@@ -166,7 +175,12 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "string",
             enum: ["progress", "final", "question", "error"],
           },
-          text: { type: "string", description: "The message to send back to OpenCode" },
+          text: {
+            type: "string",
+            description: captureHostTools
+              ? "The message to send back through the OMP turn"
+              : "The message to send back to OpenCode",
+          },
           metadata: {
             type: "object",
             additionalProperties: { type: "string" },
@@ -286,6 +300,21 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
       const selected = selectedHostTool(record.host_tool_choice)
       if (selected && selected !== name) {
         return toolResultError(`This turn requires host tool ${selected}, not ${name}`)
+      }
+
+      let serializedArguments: string
+      try {
+        serializedArguments = JSON.stringify(toolArguments)
+      } catch (error) {
+        return toolResultError(
+          `Host tool arguments are not JSON-serializable: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+      const argumentBytes = utf8ByteLength(serializedArguments)
+      if (argumentBytes > MAX_HOST_TOOL_ARGUMENT_BYTES) {
+        return toolResultError(
+          `Host tool arguments are ${argumentBytes} serialized bytes and exceed the ${MAX_HOST_TOOL_ARGUMENT_BYTES}-byte limit; reduce the arguments or split the operation`,
+        )
       }
 
       const toolCall: HostToolCall = {
@@ -521,12 +550,41 @@ function json(value: unknown, status = 200): Response {
 
 async function parseBody(request: Request): Promise<Record<string, unknown>> {
   const contentLength = Number(request.headers.get("content-length") ?? "0")
-  if (contentLength > 1_048_576) throw new Error("Request body is too large")
-  const text = await request.text()
-  if (text.length > 1_048_576) throw new Error("Request body is too large")
-  const value = JSON.parse(text) as unknown
+  if (contentLength > MAX_CHANNEL_REQUEST_BODY_BYTES) {
+    throw new ChannelHttpError(
+      `Request body exceeds the ${MAX_CHANNEL_REQUEST_BODY_BYTES}-byte Channel limit`,
+      413,
+    )
+  }
+
+  const decoder = new TextDecoder()
+  const reader = request.body?.getReader()
+  let receivedBytes = 0
+  let text = ""
+  if (reader) {
+    while (true) {
+      const chunk = await reader.read()
+      if (chunk.done) break
+      receivedBytes += chunk.value.byteLength
+      if (receivedBytes > MAX_CHANNEL_REQUEST_BODY_BYTES) {
+        void reader.cancel().catch(() => undefined)
+        throw new ChannelHttpError(
+          `Request body exceeds the ${MAX_CHANNEL_REQUEST_BODY_BYTES}-byte Channel limit`,
+          413,
+        )
+      }
+      text += decoder.decode(chunk.value, { stream: true })
+    }
+    text += decoder.decode()
+  }
+  let value: unknown
+  try {
+    value = JSON.parse(text) as unknown
+  } catch {
+    throw new ChannelHttpError("Request body must be valid JSON", 400)
+  }
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("Expected a JSON object")
+    throw new ChannelHttpError("Expected a JSON object", 400)
   }
   return value as Record<string, unknown>
 }
@@ -841,6 +899,18 @@ http = Bun.serve({
 
       return json({ error: "not found" }, 404)
     } catch (error) {
+      if (error instanceof ChannelHttpError) {
+        return Response.json(
+          { error: error.message },
+          {
+            status: error.status,
+            headers: {
+              "cache-control": "no-store",
+              ...(error.status === 413 ? { connection: "close" } : {}),
+            },
+          },
+        )
+      }
       return json({ error: error instanceof Error ? error.message : String(error) }, 500)
     }
   },

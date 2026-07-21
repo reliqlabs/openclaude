@@ -5,6 +5,8 @@ import { join } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { z } from "zod"
+import { sendMessage } from "../src/client.js"
+import { canonicalToolJson } from "../src/omp/tool-protocol.js"
 import { appendHookEvent, eventFromHook } from "../src/runtime/events.js"
 import {
   atomicWriteJson,
@@ -13,6 +15,11 @@ import {
   writePrivateText,
 } from "../src/runtime/paths.js"
 import { readRequest, readWorkerState } from "../src/runtime/state.js"
+import {
+  MAX_CHANNEL_REQUEST_BODY_BYTES,
+  MAX_HOST_TOOL_ARGUMENT_BYTES,
+  utf8ByteLength,
+} from "../src/transport-limits.js"
 import { PROTOCOL_VERSION, type WorkerState } from "../src/types.js"
 
 const cleanup: string[] = []
@@ -659,7 +666,14 @@ describe("Claude Channel bridge", () => {
         stderr: "pipe",
       }),
     )
-    expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(["reply", "omp_tool"])
+    const captureTools = (await client.listTools()).tools
+    expect(captureTools.map((tool) => tool.name)).toEqual(["reply", "omp_tool"])
+    expect(captureTools.find((tool) => tool.name === "reply")?.description).toContain(
+      "active OMP turn",
+    )
+    expect(captureTools.find((tool) => tool.name === "reply")?.description).not.toContain(
+      "OpenCode",
+    )
 
     const online = await eventually(async () => {
       const latest = await readWorkerState(id, home)
@@ -670,6 +684,61 @@ describe("Claude Channel bridge", () => {
       authorization: "Bearer host-tool-token",
       "content-type": "application/json",
     }
+
+    const malformedJson = await fetch(`${endpoint}/v1/messages`, {
+      method: "POST",
+      headers,
+      body: "{",
+    })
+    expect(malformedJson.status).toBe(400)
+    expect(await malformedJson.json()).toEqual({ error: "Request body must be valid JSON" })
+
+    await expect(sendMessage(id, "\0".repeat(700_000), { home })).rejects.toMatchObject({
+      status: 413,
+      body: {
+        limit_bytes: MAX_CHANNEL_REQUEST_BODY_BYTES,
+        actual_bytes: expect.any(Number),
+      },
+    })
+
+    // This is shaped like a worst-case valid OMP request: the catalog is sent
+    // as structured host_tools and is also embedded in the prompt. Quotes and
+    // backslashes expand again when that prompt is JSON encoded. It exceeded
+    // the former 1 MiB transport cap despite staying below the OMP prompt,
+    // description, catalog, and tool-count bounds.
+    const escapePair = '"\\'
+    const escapedTools = Array.from({ length: 16 }, (_, index) => ({
+      name: `escaped_${index}`,
+      description: escapePair.repeat(4_000),
+      input_schema: {
+        type: "object",
+        properties: { value: { type: "string" } },
+      },
+    }))
+    const escapedCatalog = canonicalToolJson(escapedTools)
+    const escapedText = `${escapePair.repeat(80_000)}\n${escapedCatalog}`
+    const escapedBody = JSON.stringify({
+      text: escapedText,
+      request_id: "escaped-envelope",
+      host_tools: escapedTools,
+      host_tool_choice: { type: "tool", name: "missing" },
+    })
+    expect(utf8ByteLength(escapedCatalog)).toBeLessThan(350_000)
+    expect(utf8ByteLength(escapedText)).toBeLessThan(500_000)
+    expect(utf8ByteLength(escapedBody)).toBeGreaterThan(1_048_576)
+    expect(utf8ByteLength(escapedBody)).toBeLessThan(MAX_CHANNEL_REQUEST_BODY_BYTES)
+    const escapedEnvelope = await fetch(`${endpoint}/v1/messages`, {
+      method: "POST",
+      headers,
+      body: escapedBody,
+    })
+    // Reaching semantic tool-choice validation proves the body passed the
+    // transport-size check without starting a real Channel turn.
+    expect(escapedEnvelope.status).toBe(400)
+    expect(await escapedEnvelope.json()).toMatchObject({
+      error: "host_tool_choice names an unavailable tool: missing",
+    })
+
     const malformed = await fetch(`${endpoint}/v1/messages`, {
       method: "POST",
       headers,
@@ -726,6 +795,24 @@ describe("Claude Channel bridge", () => {
       arguments: { request_id: "host-tool-turn", name: "grep", arguments: {} },
     })
     expect(wrongNamedTool.isError).toBe(true)
+    const oversizedArguments = await client.callTool({
+      name: "omp_tool",
+      arguments: {
+        request_id: "host-tool-turn",
+        name: "read",
+        arguments: { payload: "x".repeat(MAX_HOST_TOOL_ARGUMENT_BYTES) },
+      },
+    })
+    expect(oversizedArguments.isError).toBe(true)
+    expect(oversizedArguments.content).toContainEqual(
+      expect.objectContaining({
+        text: expect.stringContaining(`${MAX_HOST_TOOL_ARGUMENT_BYTES}-byte limit`),
+      }),
+    )
+    expect(await readRequest(id, "host-tool-turn", home)).toMatchObject({
+      phase: "sent",
+      replies: [],
+    })
 
     await appendHookEvent(
       id,
@@ -779,7 +866,24 @@ describe("Claude Channel bridge", () => {
     })
     expect(terminal.replies.filter((reply) => reply.kind === "tool")).toHaveLength(1)
     expect(await readWorkerState(id, home)).toMatchObject({ phase: "idle" })
-  })
+
+    // Exercise the server-side path last because a 413 intentionally closes
+    // the HTTP connection without draining the rejected oversized body.
+    const serverOversizeBody = JSON.stringify({
+      text: "Reject before parsing",
+      padding: "x".repeat(MAX_CHANNEL_REQUEST_BODY_BYTES),
+    })
+    expect(utf8ByteLength(serverOversizeBody)).toBeGreaterThan(MAX_CHANNEL_REQUEST_BODY_BYTES)
+    const serverOversize = await fetch(`${endpoint}/v1/messages`, {
+      method: "POST",
+      headers,
+      body: serverOversizeBody,
+    })
+    expect(serverOversize.status).toBe(413)
+    expect(await serverOversize.json()).toMatchObject({
+      error: expect.stringContaining(`${MAX_CHANNEL_REQUEST_BODY_BYTES}-byte Channel limit`),
+    })
+  }, 20_000)
 
   test("fences malformed active-request bookkeeping when Channel closes", async () => {
     const home = await mkdtemp(join(tmpdir(), "openclaude-malformed-close-test-"))

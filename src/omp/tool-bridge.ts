@@ -151,6 +151,14 @@ export function ompToolContract(
   context: PiContext,
   choice: PiSimpleStreamOptions["toolChoice"],
 ): OmpToolContract {
+  if (choice === "none") {
+    const tools: HostToolSpec[] = []
+    return {
+      tools,
+      choice,
+      key: digest(`${canonicalToolJson(tools)}\0${canonicalToolJson(choice)}`, 24),
+    }
+  }
   const tools = normalizeTools(context)
   const normalizedChoice = normalizeChoice(choice, tools)
   return {

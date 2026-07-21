@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import type { HostToolCall } from "../types.js"
+import type { HostToolCall, HostToolChoice } from "../types.js"
 
 /** Stable JSON used to bind OMP tool calls and results to transcript identity. */
 export function canonicalToolJson(value: unknown): string {
@@ -38,4 +38,16 @@ function shortDigest(value: string, length: number): string {
 /** Must match the assistant history entry generated from OMP's canonical call. */
 export function canonicalToolCallEntry(call: HostToolCall): string {
   return `[ran tool ${call.name} args=${shortDigest(canonicalToolJson(call.arguments), 16)}]`
+}
+
+export function selectedHostTool(choice: HostToolChoice | undefined): string | undefined {
+  if (!choice || typeof choice === "string") return undefined
+  if (choice.type === "tool") return choice.name
+  return "function" in choice ? choice.function.name : choice.name
+}
+
+export function hostChoiceRequiresTool(choice: HostToolChoice | undefined): boolean {
+  return (
+    choice === "any" || choice === "required" || (Boolean(choice) && typeof choice === "object")
+  )
 }

@@ -1,3 +1,4 @@
+import { hostChoiceRequiresTool, selectedHostTool } from "../omp/tool-protocol.js"
 import type { ClaudeReply, RequestPhase, RequestRecord, WorkerState } from "../types.js"
 import { readRecentEvents, readRequest, writeRequest } from "./state.js"
 
@@ -106,14 +107,24 @@ export async function reconcileActiveRequestFromHooks(
       if (terminalReply.kind === "error") record.error = terminalReply.text.slice(0, 4_000)
       else delete record.error
     } else if (terminal.message_delta) {
-      record.phase = "completed"
-      record.replies.push({
-        kind: "final",
-        text: terminal.message_delta,
-        created_at: now,
-        metadata: { fallback: "stop_hook" },
-      })
-      delete record.error
+      if (hostChoiceRequiresTool(record.host_tool_choice)) {
+        const selected = selectedHostTool(record.host_tool_choice)
+        const text = selected
+          ? `Claude Code stopped without requesting the required OMP tool ${selected}.`
+          : "Claude Code stopped without requesting a required OMP tool."
+        record.phase = "failed"
+        record.error = "missing_required_host_tool"
+        record.replies.push({ kind: "error", text, created_at: now })
+      } else {
+        record.phase = "completed"
+        record.replies.push({
+          kind: "final",
+          text: terminal.message_delta,
+          created_at: now,
+          metadata: { fallback: "stop_hook" },
+        })
+        delete record.error
+      }
     } else if (!["tool_call", "completed", "needs_input", "failed"].includes(record.phase)) {
       record.phase = "failed"
       record.error = "missing_channel_reply"

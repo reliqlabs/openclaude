@@ -87,6 +87,18 @@ describe("OMP host-tool bridge", () => {
     )
   })
 
+  test("drops the catalog entirely when the host forbids tools", () => {
+    const contract = ompToolContract(
+      context([{ name: "ignored", parameters: Symbol("not needed") }]),
+      "none",
+    )
+    expect(contract.tools).toEqual([])
+    expect(contract.choice).toBe("none")
+    expect(ompToolPrompt("Summarize", "no-tool-request", contract)).toContain(
+      "Offered OMP tools (descriptions and JSON Schemas): []",
+    )
+  })
+
   test("rejects non-JSON schemas, control characters, and UTF-8 oversized descriptions", () => {
     expectPickerError(
       () => ompToolContract(context([{ name: "bad", parameters: Symbol("schema") }]), "auto"),

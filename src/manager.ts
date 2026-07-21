@@ -885,6 +885,15 @@ function throwWithCleanupFailure(reason: unknown, cleanupError: unknown): never 
 
 export async function startWorker(options: StartWorkerOptions): Promise<WorkerSnapshot> {
   throwIfAborted(options.signal)
+  const tools = normalizeClaudeTools(options.tools)
+  const isOmpPicker = options.owner?.kind === "omp_picker"
+  const isOmpAdvisor = isOmpPicker && options.owner?.agent === "advisor"
+  const exposesOmpTool = isOmpPicker && !isOmpAdvisor
+  if (exposesOmpTool && (tools === undefined || tools.length > 0)) {
+    throw new Error(
+      "OMP host-tool capture workers must explicitly disable every Claude native tool",
+    )
+  }
   await assertClaudeVersion()
   throwIfAborted(options.signal)
   const paths = workerPaths(options.id, options.home)
@@ -991,10 +1000,7 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
       if (mode === "claude") await gitRoot(launchCwd)
       throwIfAborted(options.signal)
 
-      const tools = normalizeClaudeTools(options.tools)
       const settingSources = normalizeClaudeSettingSources(options.settingSources)
-      const isOmpPicker = options.owner?.kind === "omp_picker"
-      const exposesOmpTool = isOmpPicker && options.owner?.agent !== "advisor"
 
       const now = new Date().toISOString()
       const state: WorkerState = {
@@ -1066,7 +1072,7 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
         const allowedTools = [
           "mcp__openclaude__reply",
           ...(exposesOmpTool ? ["mcp__openclaude__omp_tool"] : []),
-          ...(isOmpPicker ? (tools ?? []) : []),
+          ...(isOmpAdvisor ? (tools ?? []) : []),
         ].filter((tool, index, all) => all.indexOf(tool) === index)
         const claudeArgs = [
           executable("claude"),

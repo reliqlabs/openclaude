@@ -230,6 +230,7 @@ export function registerWorkerTools(
   pi.registerTool({
     name: "claude_worker",
     label: "Claude worker",
+    loadMode: "essential",
     description:
       "Start, inspect, list, or stop a persistent Claude Code Channel worker. Use worktree_mode=current to share the current worktree; claude lets Claude create one; external creates a deterministic Git worktree.",
     approval: "exec",
@@ -343,6 +344,7 @@ export function registerWorkerTools(
   pi.registerTool({
     name: "claude_send",
     label: "Claude send",
+    loadMode: "essential",
     description:
       "Send a conversational task to a persistent Claude Code worker. Claude retains session context and uses its normal Read/Edit/Bash/MCP tools in the selected cwd or worktree.",
     approval: "exec",
@@ -441,6 +443,7 @@ export function registerWorkerTools(
   pi.registerTool({
     name: "claude_wait",
     label: "Claude wait",
+    loadMode: "essential",
     description: "Wait for an asynchronous Claude request and return any progress or final reply.",
     approval: "read",
     parameters: z.object({
@@ -477,6 +480,7 @@ export function registerWorkerTools(
   pi.registerTool({
     name: "claude_permission",
     label: "Claude permission",
+    loadMode: "essential",
     description:
       "Explicitly allow or deny one pending Claude tool permission. Bypass-mode workers never create these requests.",
     approval: "write",

@@ -424,6 +424,8 @@ describe("OpenClaude omp picker provider", () => {
       disableAutoMemory: true,
       owner: { agent: "side" },
     })
+    expect(runtime.sends[1]?.hostTools).toEqual([])
+    expect(runtime.sends[1]?.hostToolChoice).toBe("none")
   })
 
   test("treats omitted and empty omp tool grants as no native Claude tools", async () => {

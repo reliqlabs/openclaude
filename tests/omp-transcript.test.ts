@@ -42,6 +42,19 @@ const ompHarnessPrompt = [
   "<critical>Never narrate session limits.</critical>",
 ].join("\n\n")
 
+const ompHarnessWithXdev = ompHarnessPrompt.replace(
+  "TOOL POLICY\n==============",
+  [
+    "# xd:// Tool Devices",
+    "Additional tools are mounted as virtual devices, executed by writing a JSON args object as `content` to `xd://` via `write`.",
+    "Invalid args return the schema in the error — fix and retry.",
+    "- `example_tool`: inspect the example service",
+    "  - `xd://example_tool`",
+    "",
+    "TOOL POLICY\n==============",
+  ].join("\n"),
+)
+
 function ompProjectPrompt(repoRule: string, append = ""): string {
   return [
     "PROJECT\n===================================",
@@ -219,6 +232,7 @@ describe("omp transcript canonicalization", () => {
   test("accepts tool-result continuations and matches the tool-call cursor entry", () => {
     const first = extractOmpTurn(context([{ role: "user", content: "Read the manifest" }]))
     const call = { id: "oc-call-1", name: "read", arguments: { path: "package.json" } }
+    const result = `${"x".repeat(1_000)}END_OF_IMMEDIATE_RESULT`
     const committed = digest(
       `${first.transcript}\n\nAssistant: ${canonicalToolCallEntry(call)}`,
       64,
@@ -231,14 +245,16 @@ describe("omp transcript canonicalization", () => {
           role: "toolResult",
           toolCallId: call.id,
           toolName: call.name,
-          content: [{ type: "text", text: '{"name":"@reliqlabs/openclaude"}' }],
+          content: [{ type: "text", text: result }],
           isError: false,
         },
       ]),
     )
     expect(continuation.prefixHash).toBe(committed)
     expect(continuation.latest).toContain("Tool result (read)")
-    expect(continuation.latest).toContain("@reliqlabs/openclaude")
+    expect(continuation.latest).toContain("END_OF_IMMEDIATE_RESULT")
+    expect(continuation.transcript).toContain(`${"x".repeat(400)}…`)
+    expect(continuation.transcript).not.toContain("END_OF_IMMEDIATE_RESULT")
   })
 
   test("history changes rotate the message key and prefix hash", () => {
@@ -376,6 +392,19 @@ describe("omp transcript canonicalization", () => {
     expect(turn.prefixHash).not.toBe(digest("", 64))
   })
 
+  test("preserves trusted xd device instructions while filtering the stock tool policy", () => {
+    const turn = extractOmpTurn(
+      context([{ role: "user", content: "Inspect the example service" }], [ompHarnessWithXdev]),
+    )
+    expect(turn.bootstrap).toContain("# xd:// Tool Devices")
+    expect(turn.bootstrap).toContain("xd://example_tool")
+    expect(turn.bootstrap).toContain(
+      "devices remain owned, validated, approved, and executed by OMP",
+    )
+    expect(turn.bootstrap).not.toContain("Use omp tools for every operation.")
+    expect(turn.bootstrap).not.toContain("Call omp_read before editing.")
+  })
+
   test("changed system context rotates the canonical identity", () => {
     const messages: PiMessage[] = [
       { role: "user", content: "First" },
@@ -478,7 +507,9 @@ describe("omp transcript canonicalization", () => {
     expect(turn.bootstrap).toContain("OMP Memory Context")
     expect(turn.bootstrap).toContain("OMP Auto-Learn Guidance")
     expect(turn.bootstrap).toContain("OMP MCP Server Instructions")
-    expect(turn.bootstrap).toContain("experiment, and MCP tool instructions are reference context")
+    expect(turn.bootstrap).toContain(
+      "host facilities are callable only when their exact tool is listed",
+    )
     expect(turn.bootstrap).not.toContain("volatile-omp-model")
   })
 })

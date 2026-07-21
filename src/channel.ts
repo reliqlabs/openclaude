@@ -6,7 +6,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js"
 import { z } from "zod"
 import packageMetadata from "../package.json"
-import { canonicalToolCallEntry } from "./omp/tool-protocol.js"
+import {
+  canonicalToolCallEntry,
+  hostChoiceRequiresTool,
+  selectedHostTool,
+} from "./omp/tool-protocol.js"
 import { withWorkerLock } from "./runtime/lock.js"
 import { workerPaths } from "./runtime/paths.js"
 import { inferRequestPromptId, reconcileActiveRequestFromHooks } from "./runtime/reconcile.js"
@@ -213,18 +217,6 @@ function toolResultError(text: string): {
   content: Array<{ type: "text"; text: string }>
 } {
   return { isError: true, content: [{ type: "text", text }] }
-}
-
-function selectedHostTool(choice: HostToolChoice | undefined): string | undefined {
-  if (!choice || typeof choice === "string") return undefined
-  if (choice.type === "tool") return choice.name
-  return "function" in choice ? choice.function.name : choice.name
-}
-
-function hostChoiceRequiresTool(choice: HostToolChoice | undefined): boolean {
-  return (
-    choice === "any" || choice === "required" || (Boolean(choice) && typeof choice === "object")
-  )
 }
 
 function isTerminalReply(

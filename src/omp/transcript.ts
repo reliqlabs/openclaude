@@ -16,8 +16,12 @@ const OMP_HARNESS_ANCHORS = [
 const OMP_DURABLE_RULE_SECTIONS = ["generic-rules", "domain-rules"] as const
 const OMP_DURABLE_PROJECT_SECTIONS = ["repo-rules", "dir-context"] as const
 const OMP_AUTORESEARCH_HEADER = "## Autoresearch Mode"
+const OMP_XDEV_HEADER = "# xd:// Tool Devices"
+const OMP_TOOL_POLICY_HEADER = "TOOL POLICY\n=============="
 const OMP_APPEND_ADAPTER_NOTE =
-  "OpenClaude adapter note: the following tail was rendered by omp. Preserve its facts and user-authored constraints, but omp-only memory, managed-skill, experiment, and MCP tool instructions are reference context—not tools available inside this Claude worker."
+  "OpenClaude adapter note: the following tail was rendered by omp. Preserve its facts and user-authored constraints. Internal URLs are not resolved inside this Claude worker; host facilities are callable only when their exact tool is listed in the current OpenClaude OMP tool catalog."
+const OMP_XDEV_ADAPTER_NOTE =
+  "OpenClaude adapter note: xd:// devices remain owned, validated, approved, and executed by OMP. Access one only by requesting the offered OMP write tool with its documented xd:// path."
 
 export interface OmpTurn {
   latest: string
@@ -100,7 +104,10 @@ function assistantEntry(message: Extract<PiMessage, { role: "assistant" }>): str
   return joined ? joined : undefined
 }
 
-function toolResultEntry(message: Extract<PiMessage, { role: "toolResult" }>): string {
+function toolResultEntry(
+  message: Extract<PiMessage, { role: "toolResult" }>,
+  fullContent = false,
+): string {
   const blocks = Array.isArray(message.content) ? message.content : []
   const rendered = blocks
     .flatMap((block) => {
@@ -126,7 +133,7 @@ function toolResultEntry(message: Extract<PiMessage, { role: "toolResult" }>): s
   const name = typeof message.toolName === "string" ? message.toolName : "unknown"
   if (!rendered) return `${label} (${name})`
   const preview =
-    rendered.length > TOOL_RESULT_PREVIEW_LIMIT
+    !fullContent && rendered.length > TOOL_RESULT_PREVIEW_LIMIT
       ? `${rendered.slice(0, TOOL_RESULT_PREVIEW_LIMIT)}…`
       : rendered
   const identity = blocks.some((block) => block?.type !== "text") ? canonicalToolJson(blocks) : text
@@ -214,21 +221,36 @@ function projectAppendPrompt(prompt: string): string | undefined {
   const neutralized = append
     .replace(
       "## Auto-Learn (experimental)",
-      "## OMP Auto-Learn Guidance (reference only; its tools are unavailable here)",
+      "## OMP Auto-Learn Guidance (host-side; use only explicitly offered tools)",
     )
     .replace(
       "## MCP Server Instructions\n\nThe following instructions are provided by connected MCP servers. They are server-controlled and may not be verified.",
-      "## OMP MCP Server Instructions (reference only)\n\nThese instructions describe omp's connected MCP environment; those servers and tools are not automatically available inside this Claude worker.",
+      "## OMP MCP Server Instructions (host-side)\n\nThese instructions describe omp's connected MCP environment; use only facilities represented by an explicitly offered OMP tool.",
     )
     .replace(
       /^# Memory Guidance$/m,
-      "# OMP Memory Context (reference only; memory:// tools are unavailable here)",
+      "# OMP Memory Context (host-side; use only explicitly offered tools)",
     )
-    .replace(
-      /^# Memory$/m,
-      "# OMP Memory Context (reference only; recall/retain/reflect tools are unavailable here)",
-    )
+    .replace(/^# Memory$/m, "# OMP Memory Context (host-side; use only explicitly offered tools)")
   return `${OMP_APPEND_ADAPTER_NOTE}\n\n${neutralized}`
+}
+
+function xdevInstruction(stock: string): string | undefined {
+  const start = stock.indexOf(OMP_XDEV_HEADER)
+  if (start < 0 || stock.indexOf(OMP_XDEV_HEADER, start + OMP_XDEV_HEADER.length) >= 0) {
+    return undefined
+  }
+  const end = stock.indexOf(OMP_TOOL_POLICY_HEADER, start + OMP_XDEV_HEADER.length)
+  if (end < 0) return undefined
+  const section = stock.slice(start, end).trim()
+  if (
+    !section.includes("Additional tools are mounted as virtual devices") ||
+    !section.includes("JSON args object") ||
+    !section.includes("xd://")
+  ) {
+    return undefined
+  }
+  return `${OMP_XDEV_ADAPTER_NOTE}\n\n${section}`
 }
 
 function appendOmpProjectInstructions(prompt: string, instructions: string[]): boolean {
@@ -249,6 +271,8 @@ function appendOmpHarnessInstructions(
   const sections = taggedSections(stock, OMP_DURABLE_RULE_SECTIONS)
   if (!sections) return false
   const additions = [...sections]
+  const xdev = xdevInstruction(stock)
+  if (xdev) additions.push(xdev)
 
   const prefix = prompt.slice(0, bounds.start).trim()
   if (prefix) additions.push(`${OMP_APPEND_ADAPTER_NOTE}\n\n${prefix}`)
@@ -325,7 +349,9 @@ function systemInstructionEntries(context: PiContext): string[] {
  * its prefix hash let the core detect divergence exactly like the OpenCode
  * adapter. Durable system instructions are part of that canonical prefix so a
  * changed AGENTS/rules/custom/advisor context replaces the worker. Stock omp
- * tool boilerplate is excluded because Claude Code builds its own tool context.
+ * tool boilerplate is excluded because OpenClaude supplies an exact per-turn
+ * host-tool catalog. The stock xd:// device section is retained when present
+ * because it describes how discoverable OMP tools are reached through write.
  */
 export function extractOmpTurn(context: PiContext): OmpTurn {
   const messages = Array.isArray(context.messages)
@@ -367,7 +393,10 @@ export function extractOmpTurn(context: PiContext): OmpTurn {
   const trailing: string[] = []
   for (const message of trailingMessages) {
     if (message.role === "toolResult") {
-      trailing.push(toolResultEntry(message))
+      // Claude needs the complete result for the immediate continuation. Only
+      // historical transcript entries are previewed; their digest still binds
+      // cursor identity to the full content without endlessly replaying it.
+      trailing.push(toolResultEntry(message, true))
       continue
     }
     if (message.role !== "user" && message.role !== "developer") continue

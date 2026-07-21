@@ -21,6 +21,7 @@ import {
   ompAgentDirectory,
   setWorkerEffort,
   startupPromptAction,
+  startWorker,
   stopWorker,
 } from "../src/manager.js"
 import { canonicalToolCallEntry } from "../src/omp/tool-protocol.js"
@@ -42,6 +43,7 @@ import {
   readJson,
   workerPaths,
 } from "../src/runtime/paths.js"
+import { reconcileActiveRequestFromHooks } from "../src/runtime/reconcile.js"
 import { readRecentEvents, readWorkerState } from "../src/runtime/state.js"
 import { mergeClaudeStatus } from "../src/runtime/status.js"
 import { PROTOCOL_VERSION, type RequestRecord, type WorkerState } from "../src/types.js"
@@ -277,6 +279,62 @@ describe("private runtime state", () => {
     }
   })
 
+  test("fails a required host-tool turn when Stop fallback contains only prose", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-required-tool-fallback-"))
+    cleanup.push(home)
+    const now = new Date().toISOString()
+    const requestId = "required-tool-request"
+    const state: WorkerState = {
+      protocol_version: PROTOCOL_VERSION,
+      generation: "required-tool-generation",
+      id: "required-tool-worker",
+      phase: "busy",
+      session_id: "required-tool-session",
+      tmux_session: "required-tool-worker",
+      cwd: home,
+      original_cwd: home,
+      worktree: { mode: "current" },
+      created_at: now,
+      updated_at: now,
+      active_request_id: requestId,
+      pending_permissions: [],
+    }
+    const record: RequestRecord = {
+      protocol_version: PROTOCOL_VERSION,
+      id: requestId,
+      text: "You must read the manifest.",
+      phase: "working",
+      created_at: now,
+      updated_at: now,
+      replies: [],
+      host_tools: [{ name: "read", input_schema: { type: "object" } }],
+      host_tool_choice: { type: "tool", name: "read" },
+    }
+    const paths = workerPaths(state.id, home)
+    await mkdir(paths.requests, { recursive: true })
+    await atomicWriteJson(paths.state, state)
+    await atomicWriteJson(join(paths.requests, `${requestId}.json`), record)
+    await appendHookEvent(
+      state.id,
+      eventFromHook({
+        hook_event_name: "Stop",
+        session_id: state.session_id,
+        prompt_id: "required-tool-prompt",
+        last_assistant_message: "I chose not to call the required tool.",
+      }),
+      home,
+    )
+
+    expect(await reconcileActiveRequestFromHooks(state, home)).toBe(true)
+    expect(await readJson<RequestRecord>(join(paths.requests, `${requestId}.json`))).toMatchObject({
+      phase: "failed",
+      error: "missing_required_host_tool",
+      replies: [{ kind: "error", text: expect.stringContaining("required OMP tool read") }],
+    })
+    expect(state.active_request_id).toBeUndefined()
+    expect(state.phase).toBe("error")
+  })
+
   test("resolves an exact tmux name from a 3.7-compatible session listing", () => {
     const sessions = [
       "$0\topenclaude-picker-sonnet-primary-abc",
@@ -403,6 +461,28 @@ describe("private runtime state", () => {
     expect(claudeToolsArguments(undefined)).toEqual([])
     expect(claudeToolsArguments([])).toEqual(["--tools", ""])
     expect(claudeToolsArguments(["Read", "Glob"])).toEqual(["--tools", "Glob,Read"])
+  })
+
+  test("requires OMP capture workers to disable Claude native tools explicitly", async () => {
+    const base = {
+      id: "unsafe-omp-capture",
+      cwd: "/tmp",
+      worktreeMode: "current" as const,
+      permissionMode: "manual" as const,
+      owner: {
+        kind: "omp_picker" as const,
+        provider_id: "openclaude",
+        session_id: "unsafe-session",
+        agent: "primary",
+        model: "sonnet",
+      },
+    }
+    await expect(startWorker({ ...base, tools: ["Read"] })).rejects.toThrow(
+      "must explicitly disable every Claude native tool",
+    )
+    await expect(startWorker(base)).rejects.toThrow(
+      "must explicitly disable every Claude native tool",
+    )
   })
 
   test("does not inject effort into a replacement worker generation", async () => {

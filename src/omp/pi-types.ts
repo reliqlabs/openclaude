@@ -226,6 +226,8 @@ export interface PiToolDefinition<TDetails = unknown> {
   name: string
   label: string
   description: string
+  /** Keep the tool in the provider catalog instead of mounting it behind xd:// discovery. */
+  loadMode?: "essential" | "discoverable"
   /** Zod (from pi.zod), ArkType, or plain JSON-schema-shaped object. */
   parameters: unknown
   approval?: "read" | "write" | "exec"

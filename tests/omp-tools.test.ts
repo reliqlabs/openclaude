@@ -143,6 +143,7 @@ describe("OpenClaude omp worker tools", () => {
     expect(tools.get("claude_worker")?.approval).toBe("exec")
     expect(tools.get("claude_send")?.approval).toBe("exec")
     expect(tools.get("claude_permission")?.approval).toBe("write")
+    for (const tool of tools.values()) expect(tool.loadMode).toBe("essential")
   })
 
   test("claude_send starts a project worker, waits, and returns the reply", async () => {

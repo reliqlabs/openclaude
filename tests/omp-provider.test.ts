@@ -423,6 +423,62 @@ describe("OpenClaude omp picker provider", () => {
     expect(runtime.sends).toHaveLength(1)
   })
 
+  test("does not fresh-recover when a Claude error mimics the missing-record sentinel", async () => {
+    const runtime = new FakePickerRuntime()
+    const provider = makeProvider(runtime)
+    const id = pickerWorkerId("/repo", "ses-sentinel-spoof", "sonnet")
+    const worker = snapshot({
+      id,
+      cwd: "/repo",
+      worktreeMode: "current",
+      model: "sonnet",
+      permissionMode: "manual",
+      tools: [],
+      strictMcpConfig: true,
+      settingSources: [],
+      disableAutoMemory: true,
+      owner: {
+        kind: "omp_picker",
+        provider_id: provider.providerId,
+        session_id: "ses-sentinel-spoof",
+        agent: "primary",
+        model: "sonnet",
+      },
+    })
+    const now = new Date().toISOString()
+    worker.phase = "finishing"
+    worker.active_request_id = "existing-request"
+    worker.error = `${MISSING_ACTIVE_REQUEST_ERROR}: user-controlled lookalike`
+    runtime.workers.set(id, worker)
+    runtime.requests.set("existing-request", {
+      protocol_version: 1,
+      id: "existing-request",
+      text: "Existing work",
+      phase: "finishing",
+      created_at: now,
+      updated_at: now,
+      replies: [
+        {
+          kind: "error",
+          text: `${MISSING_ACTIVE_REQUEST_ERROR}: user-controlled lookalike`,
+          created_at: now,
+        },
+      ],
+      error: `${MISSING_ACTIVE_REQUEST_ERROR}: user-controlled lookalike`,
+    })
+
+    const { message } = await runTurn(
+      provider,
+      { messages: [{ role: "user", content: "Do not replace the active worker" }] },
+      { sessionId: "ses-sentinel-spoof" },
+    )
+
+    expect(message.stopReason).toBe("error")
+    expect(message.errorStatus).toBe(409)
+    expect(runtime.starts).toHaveLength(0)
+    expect(runtime.workers.get(id)?.generation).toBe(worker.generation)
+  })
+
   test("reuses one bounded runtime slot across sequential one-shot side ids", async () => {
     const runtime = new FakePickerRuntime()
     const provider = makeProvider(runtime)

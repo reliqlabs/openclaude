@@ -566,11 +566,22 @@ export async function admitTurn(
     worker?.active_request_id &&
     worker.error?.startsWith(`${MISSING_ACTIVE_REQUEST_ERROR}:`)
   ) {
-    // A capture worker cannot repair a missing request. Fence its exact
-    // generation and rebuild from OMP's transcript instead of repeating the
-    // same busy response indefinitely.
-    worker = await launch("fresh", worker.generation)
-    startedFresh = true
+    const activeRecord = await existingRequest(
+      runtime,
+      workerId,
+      worker.active_request_id,
+      options.home,
+      input.signal,
+      worker.generation,
+    )
+    if (!activeRecord) {
+      // A capture worker cannot repair a missing request. Fence its exact
+      // generation and rebuild from OMP's transcript instead of repeating the
+      // same busy response indefinitely. Confirm absence first so a Claude
+      // error string cannot spoof this internal recovery state.
+      worker = await launch("fresh", worker.generation)
+      startedFresh = true
+    }
   }
   if (!worker?.online) {
     // A retained non-starting generation can still own a live tmux after its

@@ -999,6 +999,34 @@ describe("Claude Channel bridge", () => {
       host_tools: [{ name: "read" }, { name: "grep" }],
     })
 
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "PreToolUse",
+        session_id: state.session_id,
+        prompt_id: "prompt-wrong-request",
+        tool_name: "mcp__openclaude__reply",
+      }),
+      home,
+    )
+    const wrongRequestReply = await client.callTool({
+      name: "reply",
+      arguments: { request_id: "not-the-active-request", kind: "final", text: "Wrong turn" },
+    })
+    expect(wrongRequestReply.isError).toBe(true)
+    expect(await readRequest(id, "host-tool-turn", home)).not.toHaveProperty("prompt_id")
+
+    await appendHookEvent(
+      id,
+      eventFromHook({
+        hook_event_name: "PreToolUse",
+        session_id: state.session_id,
+        prompt_id: "prompt-host-tool",
+        tool_name: "mcp__openclaude__reply",
+      }),
+      home,
+    )
+
     const prematureFinal = await client.callTool({
       name: "reply",
       arguments: { request_id: "host-tool-turn", kind: "final", text: "Skipped it." },

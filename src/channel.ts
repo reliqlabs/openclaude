@@ -299,11 +299,11 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
       ) {
         return toolResultError("request_id, offered name, and object arguments are required")
       }
-      const reconciliationError = await reconcileBeforeChannelCall(draft)
-      if (reconciliationError) return toolResultError(reconciliationError)
       if (draft.active_request_id !== requestId) {
         return toolResultError(`Request is not the active turn: ${requestId}`)
       }
+      const reconciliationError = await reconcileBeforeChannelCall(draft)
+      if (reconciliationError) return toolResultError(reconciliationError)
       const record = await readRequest(workerId, requestId)
       if (!record) return toolResultError(`Unknown or stale OpenClaude request: ${requestId}`)
       const recentEvents = await readRecentEvents(workerId, undefined, 100)
@@ -411,15 +411,15 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
       }
     }
 
-    const reconciliationError = await reconcileBeforeChannelCall(draft)
-    if (reconciliationError) return toolResultError(reconciliationError)
-
     if (draft.active_request_id !== requestId) {
       return {
         isError: true,
         content: [{ type: "text", text: `Request is not the active turn: ${requestId}` }],
       }
     }
+
+    const reconciliationError = await reconcileBeforeChannelCall(draft)
+    if (reconciliationError) return toolResultError(reconciliationError)
 
     const record = await readRequest(workerId, requestId)
     if (!record) {

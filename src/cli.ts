@@ -269,10 +269,12 @@ export function formatDoctor(report: Record<string, unknown>): string {
   }
   const runtime = (report.runtime ?? {}) as { path?: unknown; writable?: boolean }
   const issues = Array.isArray(report.issues) ? report.issues.map(String) : []
-  const names = ["bun", "claude", "tmux", "git", "opencode"]
+  const advisories = Array.isArray(report.advisories) ? report.advisories.map(String) : []
+  const names = ["bun", "claude", "tmux", "git", "opencode", "omp"]
   const lines = names.map((name) => {
     const available = Boolean(executables[name])
-    return `${available ? "✓" : "✗"} ${name}${versions[name] ? ` ${versions[name]}` : ""}`
+    const marker = available ? "✓" : ["opencode", "omp"].includes(name) ? "○" : "✗"
+    return `${marker} ${name}${versions[name] ? ` ${versions[name]}` : ""}`
   })
   lines.push(
     `${claude.supported ? "✓" : "✗"} Claude Code supported`,
@@ -283,6 +285,9 @@ export function formatDoctor(report: Record<string, unknown>): string {
   )
   if (issues.length) {
     lines.push("", "Issues:", ...issues.map((issue) => `- ${issue}`))
+  }
+  if (advisories.length) {
+    lines.push("", "Advisories:", ...advisories.map((advisory) => `- ${advisory}`))
   }
   return lines.join("\n")
 }

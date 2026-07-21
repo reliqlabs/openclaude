@@ -2,14 +2,14 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createServer, type OpenClaudeServerRuntime } from "../src/opencode/server.js"
 import {
   filterProjectWorkers,
   ProjectWorkerAccess,
   projectScope,
   unavailableWorkerMessage,
   type WorkerRegistry,
-} from "../src/opencode/project-workers.js"
-import { createServer, type OpenClaudeServerRuntime } from "../src/opencode/server.js"
+} from "../src/shared/project-workers.js"
 import { PROTOCOL_VERSION, type StartWorkerOptions, type WorkerSnapshot } from "../src/types.js"
 
 const cleanup: string[] = []

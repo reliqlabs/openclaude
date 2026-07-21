@@ -1,7 +1,7 @@
 {
   "name": "@reliqlabs/openclaude",
   "version": "0.2.0",
-  "description": "Run Claude Code as selectable OpenCode models or persistent channel workers",
+  "description": "Run Claude Code as selectable OpenCode/omp models or persistent channel workers",
   "type": "module",
   "license": "MIT",
   "author": "Reliq Labs",
@@ -16,6 +16,9 @@
   "keywords": [
     "opencode",
     "opencode-plugin",
+    "oh-my-pi",
+    "omp",
+    "omp-extension",
     "claude-code",
     "anthropic",
     "channel",
@@ -44,7 +47,16 @@
       "types": "./dist/opencode/tui.d.ts",
       "import": "./dist/opencode/tui.js"
     },
+    "./omp": {
+      "types": "./dist/omp/extension.d.ts",
+      "import": "./dist/omp/extension.js"
+    },
     "./package.json": "./package.json"
+  },
+  "omp": {
+    "extensions": [
+      "./dist/omp/extension.js"
+    ]
   },
   "files": [
     "dist",

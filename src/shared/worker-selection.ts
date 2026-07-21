@@ -53,7 +53,7 @@ export function selectWorkerForDirectory(
     .flatMap((worker) => {
       const score = matchingPathScore(worker, directory)
       if (!score) return []
-      const pickerOwner = worker.owner?.kind === "opencode_picker" ? worker.owner : undefined
+      const pickerOwner = worker.owner
       if (pickerOwner && sessionId && pickerOwner.session_id !== sessionId) return []
       const ownership = pickerOwner
         ? sessionId && pickerOwner.session_id === sessionId

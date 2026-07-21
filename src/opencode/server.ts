@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto"
-import { basename } from "node:path"
 import {
   type Plugin,
   type PluginModule,
@@ -7,31 +5,17 @@ import {
   type ToolContext,
   tool,
 } from "@opencode-ai/plugin"
-import {
-  decidePermission,
-  listWorkerSnapshots,
-  sendMessage,
-  waitForRequest,
-  workerSnapshot,
-} from "../client.js"
-import { attachCommand, startWorker, stopWorker } from "../manager.js"
-import type { RequestRecord, WorkerSnapshot, WorktreeMode } from "../types.js"
-import {
-  ProjectWorkerAccess,
-  unavailableWorkerMessage,
-  type WorkerRegistry,
-} from "./project-workers.js"
+import { attachCommand } from "../manager.js"
+import { formatRequest, formatWorker } from "../shared/format.js"
+import { ProjectWorkerAccess, unavailableWorkerMessage } from "../shared/project-workers.js"
+import { workerId } from "../shared/worker-id.js"
+import { defaultWorkerRuntime, type WorkerRuntime } from "../shared/worker-runtime.js"
+import type { WorktreeMode } from "../types.js"
 import { createPickerBroker, type PickerBroker, pickerProviderConfig } from "./provider.js"
 
 const z = tool.schema
 
-export interface OpenClaudeServerRuntime extends WorkerRegistry {
-  decidePermission: typeof decidePermission
-  sendMessage: typeof sendMessage
-  startWorker: typeof startWorker
-  stopWorker: typeof stopWorker
-  waitForRequest: typeof waitForRequest
-}
+export type OpenClaudeServerRuntime = WorkerRuntime
 
 interface OpenClaudeOptions {
   worker?: string
@@ -135,70 +119,6 @@ export function optionsFrom(raw?: PluginOptions): OpenClaudeOptions {
   }
 }
 
-function defaultWorker(directory: string): string {
-  const slug = basename(directory)
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, 40)
-  const digest = createHash("sha256").update(directory).digest("hex").slice(0, 8)
-  return `${slug || "project"}-${digest}`
-}
-
-function workerId(
-  explicit: string | undefined,
-  configured: string | undefined,
-  directory: string,
-): string {
-  return explicit || configured || defaultWorker(directory)
-}
-
-function formatUsage(worker: WorkerSnapshot): string {
-  const five = worker.status?.rate_limits?.five_hour
-  const week = worker.status?.rate_limits?.seven_day
-  const item = (label: string, value: typeof five) =>
-    value
-      ? `${label} ${Math.round(value.used_percentage)}% used, resets ${new Date(value.resets_at * 1_000).toLocaleString()}`
-      : `${label} unavailable`
-  return `${item("5h", five)}; ${item("7d", week)}`
-}
-
-function formatWorker(worker: WorkerSnapshot): string {
-  const currentCwd = worker.status?.worktree?.path ?? worker.status?.cwd ?? worker.cwd
-  const activity = worker.recent_events
-    .filter((event) => event.tool_name)
-    .slice(-5)
-    .map((event) => `${event.hook_event_name}: ${event.tool_name}`)
-  return [
-    `${worker.id}: ${worker.online ? worker.phase : "offline"}`,
-    `cwd: ${currentCwd}`,
-    `tmux: ${worker.tmux_session}`,
-    `usage: ${formatUsage(worker)}`,
-    worker.active_request_id ? `active request: ${worker.active_request_id}` : undefined,
-    worker.pending_permissions.length
-      ? `permissions: ${worker.pending_permissions.map((item) => `${item.request_id} ${item.tool_name}`).join(", ")}`
-      : undefined,
-    activity.length
-      ? `recent tools:\n${activity.map((line) => `- ${line}`).join("\n")}`
-      : undefined,
-    worker.error ? `error: ${worker.error}` : undefined,
-  ]
-    .filter(Boolean)
-    .join("\n")
-}
-
-function formatRequest(record: RequestRecord): string {
-  const messages = record.replies.map((reply) => {
-    const heading = reply.kind === "final" ? "Claude" : `Claude ${reply.kind}`
-    return `${heading}:\n${reply.text}`
-  })
-  if (!messages.length) messages.push(`Claude request ${record.id} is ${record.phase}.`)
-  if (!["completed", "needs_input", "failed"].includes(record.phase)) {
-    messages.push(`Request id: ${record.id} (use claude_wait to continue waiting)`)
-  }
-  return messages.join("\n\n")
-}
-
 async function askForLaunchRisks(
   context: ToolContext,
   worker: string,
@@ -260,17 +180,7 @@ async function relayPendingPermissions(
   }
 }
 
-const defaultRuntime: OpenClaudeServerRuntime = {
-  decidePermission,
-  listWorkerSnapshots,
-  sendMessage,
-  startWorker,
-  stopWorker,
-  waitForRequest,
-  workerSnapshot,
-}
-
-export function createServer(runtime: OpenClaudeServerRuntime = defaultRuntime): Plugin {
+export function createServer(runtime: OpenClaudeServerRuntime = defaultWorkerRuntime): Plugin {
   return async ({ directory }, rawOptions) => {
     const configured = optionsFrom(rawOptions)
     if (
@@ -422,9 +332,9 @@ export function createServer(runtime: OpenClaudeServerRuntime = defaultRuntime):
             const workerAccess = new ProjectWorkerAccess(context.directory, runtime)
             context.metadata({ title: `Claude: sending to ${id}` })
             let worker = await workerAccess.optional(id)
-            if (worker?.owner?.kind === "opencode_picker") {
+            if (worker?.owner) {
               throw new Error(
-                `Claude worker ${id} is reserved for OpenCode picker session ${worker.owner.session_id}; send through model ${worker.owner.provider_id}/${worker.owner.model} instead`,
+                `Claude worker ${id} is reserved for picker session ${worker.owner.session_id}; send through model ${worker.owner.provider_id}/${worker.owner.model} instead`,
               )
             }
             const autoStart = args.start_if_missing ?? configured.autoStart

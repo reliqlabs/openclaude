@@ -7,7 +7,15 @@ export {
   waitForRequest,
   workerSnapshot,
 } from "./client.js"
-export { attachCommand, doctor, startWorker, stopWorker } from "./manager.js"
+export {
+  attachCommand,
+  type ClaudeEffort,
+  doctor,
+  isClaudeEffort,
+  setWorkerEffort,
+  startWorker,
+  stopWorker,
+} from "./manager.js"
 export type {
   ClaudeReply,
   ClaudeStatus,

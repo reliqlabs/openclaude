@@ -35,6 +35,9 @@ export interface ClaudeStatus {
     five_hour?: RateLimitWindow
     seven_day?: RateLimitWindow
   }
+  effort?: {
+    level?: string
+  }
   context_window?: Record<string, unknown>
   cost?: Record<string, unknown>
   workspace?: Record<string, unknown>
@@ -56,7 +59,7 @@ export interface PermissionRequest {
 }
 
 export interface PickerWorkerOwner {
-  kind: "opencode_picker"
+  kind: "opencode_picker" | "omp_picker"
   provider_id: string
   session_id: string
   agent: string

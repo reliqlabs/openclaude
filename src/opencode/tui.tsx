@@ -2,9 +2,9 @@
 import type { TuiPlugin, TuiPluginModule } from "@opencode-ai/plugin/tui"
 import { createSignal } from "solid-js"
 import { listWorkerSnapshots } from "../runtime/state.js"
+import { filterProjectWorkers } from "../shared/project-workers.js"
+import { selectFreshestRateLimits, selectWorkerForDirectory } from "../shared/worker-selection.js"
 import type { WorkerSnapshot } from "../types.js"
-import { filterProjectWorkers } from "./project-workers.js"
-import { selectFreshestRateLimits, selectWorkerForDirectory } from "./worker-selection.js"
 
 function percent(value: number | undefined): string {
   return value === undefined ? "—" : `${Math.round(value)}%`

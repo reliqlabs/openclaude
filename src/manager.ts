@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { constants } from "node:fs"
-import { access, mkdir, realpath, unlink } from "node:fs/promises"
+import { access, mkdir, realpath, rm, unlink } from "node:fs/promises"
+import { homedir } from "node:os"
 import { dirname, extname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 import { waitForOnline } from "./client.js"
@@ -16,6 +17,7 @@ import {
 } from "./runtime/paths.js"
 import {
   readRequest,
+  readStatus,
   readWorkerState,
   workerSnapshot,
   writeRequest,
@@ -85,20 +87,42 @@ async function tmuxSessionExists(name: string): Promise<boolean> {
 
 async function acceptDevelopmentChannelRisk(tmuxSession: string): Promise<boolean> {
   const tmux = executable("tmux")
-  const deadline = Date.now() + 6_000
+  const deadline = Date.now() + 8_000
+  // A fresh worker in a folder Claude has not seen shows the workspace-trust
+  // dialog first; it blocks before the development-channel warning ever
+  // appears, so an unattended worker must accept it. Bypass-permission workers
+  // already run with --dangerously-skip-permissions in this exact folder, so
+  // accepting trust for it grants nothing the caller has not already consented
+  // to. Named workers only reach here when they explicitly opted into
+  // unattended consent (options.acceptDevelopmentChannelRisk).
+  let trustAccepted = false
+  const capture = async () => (await run([tmux, "capture-pane", "-p", "-t", tmuxSession])).stdout
+  const stillShows = async (visible: (text: string) => boolean) => {
+    // Narrow the terminal race: never send a blind Enter based on an old
+    // capture if Claude has already advanced to another prompt.
+    await Bun.sleep(100)
+    return visible(await capture())
+  }
+  const trustPromptIsVisible = (text: string) =>
+    /is this a project you created or one you trust|trust this folder/i.test(text) &&
+    /yes, i trust/i.test(text)
+  const warningIsVisible = (text: string) =>
+    text.includes("WARNING: Loading development channels") &&
+    text.includes("Channels: server:openclaude") &&
+    !/(trust this (?:folder|project)|mcp server)/i.test(text)
   do {
     try {
-      const warningIsVisible = (text: string) =>
-        text.includes("WARNING: Loading development channels") &&
-        text.includes("Channels: server:openclaude") &&
-        !/(trust this (?:folder|project)|mcp server)/i.test(text)
-      const first = await run([tmux, "capture-pane", "-p", "-t", tmuxSession])
-      if (warningIsVisible(first.stdout)) {
-        // Narrow the terminal race: never send a blind Enter based on an old
-        // capture if Claude has already advanced to another consent prompt.
-        await Bun.sleep(100)
-        const second = await run([tmux, "capture-pane", "-p", "-t", tmuxSession])
-        if (!warningIsVisible(second.stdout)) continue
+      const text = await capture()
+      if (!trustAccepted && trustPromptIsVisible(text)) {
+        if (await stillShows(trustPromptIsVisible)) {
+          // The dialog defaults to "Yes, I trust this folder"; Enter confirms.
+          await run([tmux, "send-keys", "-t", tmuxSession, "Enter"])
+          trustAccepted = true
+          await Bun.sleep(150)
+        }
+        continue
+      }
+      if (warningIsVisible(text) && (await stillShows(warningIsVisible))) {
         await run([tmux, "send-keys", "-t", tmuxSession, "Enter"])
         return true
       }
@@ -416,6 +440,11 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
         await unlink(paths.status).catch((error: NodeJS.ErrnoException) => {
           if (error.code !== "ENOENT") throw error
         })
+        // A fresh launch starts a new Claude session, so prior request records
+        // (including a durable failure) can never belong to it. Removing them
+        // lets a content-derived picker request id be re-admitted instead of
+        // replaying a cached failed reply forever.
+        await rm(paths.requests, { recursive: true, force: true })
       }
 
       let launchCwd = resolve(options.cwd)
@@ -539,7 +568,9 @@ export async function startWorker(options: StartWorkerOptions): Promise<WorkerSn
   )
 
   const snapshot = await waitForOnline(options.id, {
-    timeoutMs: options.acceptDevelopmentChannelRisk ? 8_000 : 250,
+    // An unattended worker may answer a trust dialog and then the channel
+    // warning before the channel connects; allow margin for both.
+    timeoutMs: options.acceptDevelopmentChannelRisk ? 12_000 : 250,
     ...(options.home ? { home: options.home } : {}),
   })
   if (!snapshot) throw new Error(`Worker state disappeared after launch: ${options.id}`)
@@ -603,13 +634,89 @@ export function attachCommand(snapshot: Pick<WorkerState, "tmux_session">): stri
   return `tmux attach -t ${shellQuote(snapshot.tmux_session)}`
 }
 
+const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const
+export type ClaudeEffort = (typeof EFFORT_LEVELS)[number]
+
+export function isClaudeEffort(value: string): value is ClaudeEffort {
+  return (EFFORT_LEVELS as readonly string[]).includes(value)
+}
+
+/**
+ * Set a live worker's Claude Code thinking effort with the `/effort` slash
+ * command. It is typed into the worker's tmux pane rather than sent through the
+ * Channel: `/effort` runs locally and never produces a Channel reply or Stop
+ * hook, so delivering it as a turn would leave the request dangling and block
+ * the worker. Effort is session state, so this is a no-op when the level
+ * already matches. Best-effort: returns whether the level was observed to take
+ * within the poll window; callers proceed regardless.
+ */
+export async function setWorkerEffort(
+  id: string,
+  level: ClaudeEffort,
+  home?: string,
+): Promise<boolean> {
+  const snapshot = await workerSnapshot(id, home)
+  if (!snapshot?.online) return false
+  if (snapshot.status?.effort?.level === level) return true
+  const tmux = executable("tmux")
+  if (!(await tmuxSessionExists(snapshot.tmux_session))) return false
+  // Clear any partial input, type the command, submit.
+  await run([tmux, "send-keys", "-t", snapshot.tmux_session, "-l", `/effort ${level}`])
+  await run([tmux, "send-keys", "-t", snapshot.tmux_session, "Enter"])
+  const deadline = Date.now() + 4_000
+  do {
+    await Bun.sleep(200)
+    const latest = await readStatus(id, home)
+    if (latest?.effort?.level === level) return true
+  } while (Date.now() < deadline)
+  return false
+}
+
+async function ompAnthropicCredentialAdvisory(): Promise<string | undefined> {
+  const database = join(homedir(), ".omp", "agent", "agent.db")
+  try {
+    await access(database, constants.R_OK)
+  } catch {
+    return undefined
+  }
+  try {
+    const { Database } = await import("bun:sqlite")
+    const handle = new Database(database, { readonly: true })
+    try {
+      const rows = handle.query("SELECT * FROM auth_credentials").all()
+      if (rows.some((row) => /anthropic/i.test(JSON.stringify(row)))) {
+        return "omp stores Anthropic credentials in ~/.omp/agent/agent.db; its built-in subscription login impersonates the Claude Code client. OpenClaude never uses those credentials. Consider disabling omp's anthropic provider (settings disabledProviders: [anthropic]) so subscription traffic flows only through the real Claude Code CLI."
+      }
+    } finally {
+      handle.close()
+    }
+  } catch {
+    // Advisory only: an unreadable or missing table is not a finding.
+  }
+  return undefined
+}
+
 export async function doctor(): Promise<Record<string, unknown>> {
   const executables: Record<string, string | null> = {}
   const versions: Record<string, string> = {}
   const issues: string[] = []
-  for (const name of ["bun", "claude", "tmux", "git", "opencode"]) {
+  const advisories: string[] = []
+  for (const name of ["bun", "claude", "tmux", "git"]) {
     executables[name] = Bun.which(name) ?? null
     if (!executables[name]) issues.push(`Required executable not found on PATH: ${name}`)
+  }
+  // Host harnesses are optional: the standalone CLI works without either.
+  for (const name of ["opencode", "omp"]) {
+    executables[name] = Bun.which(name) ?? null
+  }
+  if (!executables.opencode && !executables.omp) {
+    advisories.push(
+      "No host harness (opencode or omp) found on PATH; only the standalone CLI is usable.",
+    )
+  }
+  if (executables.omp) {
+    const advisory = await ompAnthropicCredentialAdvisory()
+    if (advisory) advisories.push(advisory)
   }
 
   const versionArgs: Record<string, string[]> = {
@@ -618,6 +725,7 @@ export async function doctor(): Promise<Record<string, unknown>> {
     tmux: ["-V"],
     git: ["--version"],
     opencode: ["--version"],
+    omp: ["--version"],
   }
   for (const [name, path] of Object.entries(executables)) {
     if (!path) continue
@@ -674,5 +782,6 @@ export async function doctor(): Promise<Record<string, unknown>> {
     claude,
     runtime,
     issues,
+    advisories,
   }
 }

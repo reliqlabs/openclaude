@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import {
   selectFreshestRateLimits,
   selectWorkerForDirectory,
-} from "../src/opencode/worker-selection.js"
+} from "../src/shared/worker-selection.js"
 import { PROTOCOL_VERSION, type WorkerSnapshot } from "../src/types.js"
 
 function worker(

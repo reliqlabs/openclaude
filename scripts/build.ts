@@ -16,6 +16,7 @@ const result = await Bun.build({
     join(root, "src/statusline.ts"),
     join(root, "src/opencode/server.ts"),
     join(root, "src/opencode/tui.tsx"),
+    join(root, "src/omp/extension.ts"),
   ],
   outdir,
   root: join(root, "src"),

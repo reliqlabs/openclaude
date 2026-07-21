@@ -94,6 +94,60 @@ Picker initialization fails unless `permissionMode` is `bypass` and `acceptDevel
 
 The default picker models are `openclaude/sonnet`, `openclaude/opus`, and `openclaude/fable`. These are Claude Code aliases, not API keys routed through OpenCode. Changing the picker model creates a distinct Claude session and can consume additional allowance. Configure OpenCode's `plan` agent and `small_model` to non-OpenClaude models; unsupported lanes fail closed.
 
+## Oh-My-Pi (omp)
+
+omp loads the same worker runtime through an extension module (`dist/omp/extension.js`, declared under the package's `omp.extensions` manifest key). Install with `omp plugin install @reliqlabs/openclaude` or `omp plugin link <checkout>`; marketplace installs do not load extension modules.
+
+omp has no per-plugin options tuple, so configuration comes from the environment, validated at extension load with the same rules as the OpenCode options:
+
+| Variable | Maps to | Notes |
+| --- | --- | --- |
+| `OPENCLAUDE_WORKER` | `worker` | |
+| `OPENCLAUDE_AUTO_START` | `autoStart` | `1/0/true/false` |
+| `OPENCLAUDE_PERMISSION_MODE` | `permissionMode` | |
+| `OPENCLAUDE_MODEL` | `model` | |
+| `OPENCLAUDE_WORKTREE_MODE` | `worktreeMode` | |
+| `OPENCLAUDE_WAIT_SECONDS` | `waitSeconds` | |
+| `OPENCLAUDE_ACCEPT_DEVELOPMENT_CHANNEL_RISK` | `acceptDevelopmentChannelRisk` | worker tools only; picker workers always accept it |
+| `OPENCLAUDE_PICKER` | `picker` | `--openclaude-picker` is equivalent; single opt-in |
+| `OPENCLAUDE_PICKER_WAIT_SECONDS` | `pickerWaitSeconds` | |
+
+Differences from the OpenCode plugin:
+
+- The four worker tools are identical, but omp's own tool-approval flow gates each call; risky launches (bypass, replace, external paths, development-Channel consent) additionally require an interactive confirmation dialog. Without an interactive surface (print, RPC, subagents) those launches fail and relayed Claude permissions are denied.
+- Picker mode registers the provider in-process via omp's `registerProvider` with a custom stream handler; there is no loopback HTTP broker in omp mode. Progress replies stream as thinking output.
+- Picker mode is a single opt-in: `OPENCLAUDE_PICKER=1` (or `--openclaude-picker`) registers the provider. Picker workers always run with `--dangerously-skip-permissions` and accept the research-preview Channel warning, because a model provider cannot relay Claude's permission prompts and picker workers auto-start unattended. These are hard-set for picker workers only and never change the worker tools' permission mode. omp shows a one-time notice on the first session. On a plain `omp` with no picker setting, the `openclaude` models do not appear (the worker tools still do); this is by design.
+- `/claude [worker]` shows a project-scoped status report; the footer status line shows the selected worker phase and official usage windows.
+- OpenClaude never reads or uses omp's built-in Anthropic subscription login. `openclaude doctor` warns when omp holds Anthropic credentials and suggests `disabledProviders: [anthropic]` in omp's settings.
+
+Known limitation: omp runs custom-provider replies through a leaked-thinking healer that can move reasoning-style markup (`<think>` tags, ```thinking fences) out of the visible text. When a picker reply contains such markup, the stored message no longer matches OpenClaude's transcript cursor, so the next turn replaces the worker and re-bootstraps once. This is a rare, self-correcting extra worker launch, not a failure.
+
+### omp advisor
+
+An OpenClaude model can act as omp's advisor (the `--advisor` runtime that reviews each turn and injects notes). The intended setup is a cheap main model plus a Claude advisor: run your usual cheap model, pin an OpenClaude model as the advisor, and each turn Claude reviews the session and may inject one note.
+
+```yaml
+# omp settings.yml (advisor role)
+modelRoles:
+  advisor: openclaude/sonnet
+```
+
+or per-advisor in `WATCHDOG.yml`:
+
+```yaml
+advisors:
+  - name: default
+    model: openclaude/sonnet
+```
+
+Then enable the advisor (`--advisor` or `/advisor`). Requirements: picker mode must be enabled so the provider is registered (`OPENCLAUDE_PICKER=1`); omp never auto-selects an OpenClaude model as advisor, so it must be pinned.
+
+How it works: the advisor is a full agent that emits notes by calling omp's `advise` tool. OpenClaude detects an advisor turn by that tool, drives a dedicated bypass Claude worker (separate from any main picker worker, keyed to the advisor's session), sends it the review batch, and turns Claude's reply into an `advise` note (`nit`/`concern`/`blocker`), or ends silently when Claude has nothing to add. Each reviewed turn is a Claude Code turn against your subscription, so advisor mode spends 5h/7d window per primary turn; that is the cost of a per-turn reviewer and is why the cheap-main + Claude-advisor pairing is the intended shape rather than Claude advising Claude.
+
+### omp tool-calling scope
+
+OpenClaude picker models return Claude Code's final text; the provider does not translate omp's tools into the Claude worker or surface Claude's own tool use as omp tool calls. The one exception is the advisor's `advise` tool, which the provider synthesizes as described above. Consequently OpenClaude models work today as the main picker model, as the advisor, and as any text-only role (for example eval's `completion()` slow tier). They do **not** yet work as omp `task`/reviewer subagents or other roles that require the model to drive omp's tool loop; that needs the advise adapter generalized to arbitrary tools. The main picker model is unaffected because Claude Code runs its own tools internally and returns text.
+
 ## Named-worker tools
 
 `claude_worker` accepts `start`, `status`, `list`, and `stop` actions. A start can override:

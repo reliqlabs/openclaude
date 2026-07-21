@@ -26,6 +26,8 @@ const requiredFiles = [
   "dist/opencode/server.d.ts",
   "dist/opencode/tui.js",
   "dist/opencode/tui.d.ts",
+  "dist/omp/extension.js",
+  "dist/omp/extension.d.ts",
   "dist/cli.js",
   "dist/channel.js",
   "dist/hook.js",

@@ -31,7 +31,7 @@ export async function writePickerCursor(
     id,
     async () => {
       const state = await readWorkerState(id, home)
-      if (!state || state.generation !== generation || state.owner?.kind !== "opencode_picker") {
+      if (!state || state.generation !== generation || !state.owner) {
         return false
       }
       const current = state.picker_cursor ?? null

@@ -66,7 +66,7 @@ export class FakePickerRuntime implements PickerRuntime {
     hostToolChoice?: HostToolChoice
   }> = []
   readonly stopAttempts: Array<{ id: string; expectedGeneration?: string }> = []
-  outcome: "final" | "question" | "tool" | "rate_limit" | "pending" = "final"
+  outcome: "final" | "question" | "tool" | "corrupt_tool" | "rate_limit" | "pending" = "final"
   toolCall: HostToolCall | undefined
   rotateGenerationAfterReset = false
   sendConflict = false
@@ -222,6 +222,13 @@ export class FakePickerRuntime implements PickerRuntime {
         kind: "tool",
         text: canonicalToolCallEntry(toolCall),
         tool_call: structuredClone(toolCall),
+        created_at: record.updated_at,
+      })
+    } else if (this.outcome === "corrupt_tool") {
+      record.phase = "tool_call"
+      record.replies.push({
+        kind: "tool",
+        text: "[corrupt tool reply]",
         created_at: record.updated_at,
       })
     } else {

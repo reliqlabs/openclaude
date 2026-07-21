@@ -214,10 +214,9 @@ class TurnEmitter {
   }
 
   /**
-   * Finish the turn with a single tool call. Used by the advisor adapter to
-   * synthesize an `advise` call from Claude's review reply. omp quarantines a
-   * turn that calls any tool the advisor was not granted, so callers must only
-   * emit tools that are in the advisor's set (advise/read/grep/glob).
+   * Finish the turn with one OMP-owned tool call. Generic picker turns replay
+   * the exact call captured by the Channel bridge; the advisor adapter uses
+   * the same event path to synthesize its granted `advise` call.
    */
   toolCall(
     name: string,

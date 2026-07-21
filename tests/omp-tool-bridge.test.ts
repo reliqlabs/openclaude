@@ -99,6 +99,34 @@ describe("OMP host-tool bridge", () => {
     )
   })
 
+  test("fails closed when OMP replaces native tools with an owned text dialect", () => {
+    const inbandPrompt = [
+      "# Tools",
+      "",
+      "You may call one or more functions to assist with the user query.",
+      "Tool calls are emitted as text using the exact syntax below, not as native provider tool messages.",
+      "",
+      "<tools>",
+      '{"type":"function","function":{"name":"read"}}',
+      "</tools>",
+      "",
+      "## Format guide",
+      "Emit a textual tool call.",
+    ].join("\n")
+    const ownedDialectContext = {
+      messages: [{ role: "user" as const, content: "Read a file" }],
+      systemPrompt: [inbandPrompt],
+    }
+
+    for (const choice of ["auto", "none"] as const) {
+      expectPickerError(
+        () => ompToolContract(ownedDialectContext, choice),
+        "unsupported_tool_dialect",
+        409,
+      )
+    }
+  })
+
   test("rejects non-JSON schemas, control characters, and UTF-8 oversized descriptions", () => {
     expectPickerError(
       () => ompToolContract(context([{ name: "bad", parameters: Symbol("schema") }]), "auto"),

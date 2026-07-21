@@ -9,6 +9,12 @@ const MAX_TOOL_SCHEMA_BYTES = 100_000
 const MAX_TOOL_CATALOG_BYTES = 350_000
 const MAX_CHANNEL_PROMPT_BYTES = 500_000
 const utf8 = new TextEncoder()
+const OMP_INBAND_TOOL_PROMPT_PREFIX = [
+  "# Tools",
+  "",
+  "You may call one or more functions to assist with the user query.",
+  "Tool calls are emitted as text using the exact syntax below, not as native provider tool messages.",
+].join("\n")
 
 export interface OmpToolContract {
   tools: HostToolSpec[]
@@ -118,6 +124,24 @@ function normalizeTools(context: PiContext): HostToolSpec[] {
   return tools
 }
 
+function assertNativeToolTransport(context: PiContext): void {
+  const ownedDialect = context.systemPrompt?.some((entry) => {
+    if (typeof entry !== "string") return false
+    const prompt = entry.trimStart()
+    return (
+      prompt.startsWith(OMP_INBAND_TOOL_PROMPT_PREFIX) &&
+      prompt.includes("\n<tools>\n") &&
+      prompt.includes("\n</tools>\n")
+    )
+  })
+  if (!ownedDialect) return
+  throw new PickerError(
+    "OpenClaude requires OMP's native tool transport; set tools.format to native (or auto-native) and unset PI_DIALECT",
+    409,
+    "unsupported_tool_dialect",
+  )
+}
+
 function selectedTool(choice: HostToolChoice): string | undefined {
   if (typeof choice === "string") return undefined
   if (choice.type === "tool") return choice.name
@@ -151,6 +175,7 @@ export function ompToolContract(
   context: PiContext,
   choice: PiSimpleStreamOptions["toolChoice"],
 ): OmpToolContract {
+  assertNativeToolTransport(context)
   if (choice === "none") {
     const tools: HostToolSpec[] = []
     return {

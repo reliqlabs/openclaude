@@ -9,6 +9,7 @@ import {
 import { startWorker, stopWorker } from "../manager.js"
 import { writePickerCursor } from "../runtime/state.js"
 import type {
+  HostToolCall,
   HostToolChoice,
   HostToolSpec,
   PickerCursor,
@@ -299,8 +300,21 @@ export function finalText(record: RequestRecord): string {
       rateLimited ? "rate_limit" : unavailable ? "worker_unavailable" : "claude_error",
     )
   }
+  if (record.phase === "tool_call") {
+    const reply = record.replies
+      .toReversed()
+      .find((item) => item.kind === "tool" && validHostToolCall(item.tool_call))
+    if (!reply) {
+      throw new PickerError(
+        "Claude Code produced a malformed OMP tool-call reply",
+        502,
+        "invalid_tool_call",
+      )
+    }
+    return reply.text
+  }
   const reply = record.replies
-    .filter((item) => item.kind === "final" || item.kind === "question" || item.kind === "tool")
+    .filter((item) => item.kind === "final" || item.kind === "question")
     .at(-1)
   if (!reply) {
     throw new PickerError(
@@ -310,6 +324,19 @@ export function finalText(record: RequestRecord): string {
     )
   }
   return reply.text
+}
+
+function validHostToolCall(value: HostToolCall | undefined): value is HostToolCall {
+  return Boolean(
+    value &&
+      typeof value.id === "string" &&
+      value.id.length > 0 &&
+      typeof value.name === "string" &&
+      value.name.length > 0 &&
+      value.arguments &&
+      typeof value.arguments === "object" &&
+      !Array.isArray(value.arguments),
+  )
 }
 
 function safeNumber(value: unknown): number {

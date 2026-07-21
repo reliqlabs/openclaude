@@ -2,7 +2,9 @@ import { digest, PickerError } from "../picker/core.js"
 import type { PiContext, PiMessage, PiTextContent, PiUserContent } from "./pi-types.js"
 import { canonicalToolCallEntry, canonicalToolJson } from "./tool-protocol.js"
 
-const TOOL_RESULT_PREVIEW_LIMIT = 400
+const TOOL_RESULT_PREVIEW_BYTES = 8_000
+const TOOL_RESULT_TOTAL_PREVIEW_BYTES = 64_000
+const utf8 = new TextEncoder()
 const OMP_PROJECT_PROMPT_HEADER = "PROJECT\n==================================="
 const OMP_HARNESS_ANCHORS = [
   "<system-conventions>",
@@ -104,10 +106,27 @@ function assistantEntry(message: Extract<PiMessage, { role: "assistant" }>): str
   return joined ? joined : undefined
 }
 
+interface RenderedToolResultEntry {
+  text: string
+  previewedBytes: number
+}
+
+function utf8Prefix(value: string, maxBytes: number): { text: string; bytes: number } {
+  let bytes = 0
+  let end = 0
+  for (const character of value) {
+    const size = utf8.encode(character).byteLength
+    if (bytes + size > maxBytes) break
+    bytes += size
+    end += character.length
+  }
+  return { text: value.slice(0, end), bytes }
+}
+
 function toolResultEntry(
   message: Extract<PiMessage, { role: "toolResult" }>,
-  fullContent = false,
-): string {
+  previewBytes?: number,
+): RenderedToolResultEntry {
   const blocks = Array.isArray(message.content) ? message.content : []
   const rendered = blocks
     .flatMap((block) => {
@@ -131,13 +150,22 @@ function toolResultEntry(
     .trim()
   const label = message.isError ? "Tool error" : "Tool result"
   const name = typeof message.toolName === "string" ? message.toolName : "unknown"
-  if (!rendered) return `${label} (${name})`
+  if (!rendered) return { text: `${label} (${name})`, previewedBytes: 0 }
+  const prefix =
+    previewBytes === undefined
+      ? { text: rendered, bytes: utf8.encode(rendered).byteLength }
+      : utf8Prefix(rendered, previewBytes)
   const preview =
-    !fullContent && rendered.length > TOOL_RESULT_PREVIEW_LIMIT
-      ? `${rendered.slice(0, TOOL_RESULT_PREVIEW_LIMIT)}…`
+    prefix.text.length < rendered.length
+      ? prefix.text
+        ? `${prefix.text}…`
+        : "[content omitted from older history]"
       : rendered
   const identity = blocks.some((block) => block?.type !== "text") ? canonicalToolJson(blocks) : text
-  return `${label} (${name}): ${preview}\n[result digest ${digest(identity, 16)}]`
+  return {
+    text: `${label} (${name}): ${preview}\n[result digest ${digest(identity, 16)}]`,
+    previewedBytes: prefix.bytes,
+  }
 }
 
 function transcriptEntry(message: PiMessage): string | undefined {
@@ -153,8 +181,27 @@ function transcriptEntry(message: PiMessage): string | undefined {
     const entry = assistantEntry(message)
     return entry ? `Assistant: ${entry}` : undefined
   }
-  if (message.role === "toolResult") return toolResultEntry(message)
   return undefined
+}
+
+function transcriptEntries(messages: PiMessage[]): string[] {
+  const entries = new Array<string | undefined>(messages.length)
+  let remainingToolResultBytes = TOOL_RESULT_TOTAL_PREVIEW_BYTES
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (!message) continue
+    if (message.role === "toolResult") {
+      const rendered = toolResultEntry(
+        message,
+        Math.min(TOOL_RESULT_PREVIEW_BYTES, remainingToolResultBytes),
+      )
+      entries[index] = rendered.text
+      remainingToolResultBytes -= rendered.previewedBytes
+    } else {
+      entries[index] = transcriptEntry(message)
+    }
+  }
+  return entries.filter((entry): entry is string => entry !== undefined)
 }
 
 function taggedSections(prompt: string, tags: readonly string[]): string[] | undefined {
@@ -241,7 +288,9 @@ function xdevInstruction(stock: string): string | undefined {
     return undefined
   }
   const end = stock.indexOf(OMP_TOOL_POLICY_HEADER, start + OMP_XDEV_HEADER.length)
-  if (end < 0) return undefined
+  if (end < 0 || stock.indexOf(OMP_TOOL_POLICY_HEADER, end + OMP_TOOL_POLICY_HEADER.length) >= 0) {
+    return undefined
+  }
   const section = stock.slice(start, end).trim()
   if (
     !section.includes("Additional tools are mounted as virtual devices") ||
@@ -310,7 +359,7 @@ function appendOmpHarnessInstructions(
 }
 
 /**
- * Keep instructions that still make sense inside the bypassed Claude Code
+ * Keep instructions that still make sense inside the capture-only Claude Code
  * worker without copying omp's rendered tool contract. The stock coding-agent
  * prompt has ordered structural boundaries and keeps configured rules in
  * tagged sections; its separate PROJECT block carries AGENTS/context files and
@@ -396,7 +445,7 @@ export function extractOmpTurn(context: PiContext): OmpTurn {
       // Claude needs the complete result for the immediate continuation. Only
       // historical transcript entries are previewed; their digest still binds
       // cursor identity to the full content without endlessly replaying it.
-      trailing.push(toolResultEntry(message, true))
+      trailing.push(toolResultEntry(message).text)
       continue
     }
     if (message.role !== "user" && message.role !== "developer") continue
@@ -423,16 +472,11 @@ export function extractOmpTurn(context: PiContext): OmpTurn {
   }
 
   const systemEntries = systemInstructionEntries(context)
-  const messageEntries = messages
-    .map(transcriptEntry)
-    .filter((entry): entry is string => entry !== undefined)
+  const messageEntries = transcriptEntries(messages)
   const entries = [...systemEntries, ...messageEntries]
   const transcript = entries.join("\n\n")
 
-  const priorMessageEntries = messages
-    .slice(0, prefixEnd)
-    .map(transcriptEntry)
-    .filter((entry): entry is string => entry !== undefined)
+  const priorMessageEntries = transcriptEntries(messages.slice(0, prefixEnd))
   const prefixEntries = [...systemEntries, ...priorMessageEntries]
   const prefix = prefixEntries.join("\n\n")
 

@@ -512,6 +512,20 @@ describe("OpenClaude omp picker provider", () => {
     expect(runtime.starts).toHaveLength(5)
   })
 
+  test("fails closed when a durable tool-call record lacks a structured call", async () => {
+    const runtime = new FakePickerRuntime()
+    runtime.outcome = "corrupt_tool"
+    const provider = makeProvider(runtime)
+    const { message } = await runTurn(provider, {
+      messages: [{ role: "user", content: "Read the manifest" }],
+      tools: [{ name: "read", parameters: { type: "object" } }],
+    })
+
+    expect(message.stopReason).toBe("error")
+    expect(message.errorStatus).toBe(502)
+    expect(message.errorMessage).toContain("malformed OMP tool-call reply")
+  })
+
   test("continues the same Claude worker after OMP executes a captured tool call", async () => {
     const runtime = new FakePickerRuntime()
     runtime.outcome = "tool"

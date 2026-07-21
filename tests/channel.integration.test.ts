@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Client } from "@modelcontextprotocol/sdk/client/index.js"
@@ -67,10 +67,13 @@ describe("Claude Channel bridge", () => {
       args: [join(import.meta.dir, "..", "src", "channel.ts")],
       env: {
         ...env,
+        NODE_ENV: "test",
         OPENCLAUDE_HOME: home,
         OPENCLAUDE_WORKER_ID: id,
         OPENCLAUDE_GENERATION: state.generation,
         OPENCLAUDE_PERMISSION_RELAY: "1",
+        OPENCLAUDE_TEST_NOTIFICATION_TIMEOUT_MS: "10",
+        OPENCLAUDE_TEST_NOTIFICATION_DRAIN_DELAY_MS: "75",
       },
       stderr: "pipe",
     })
@@ -138,6 +141,11 @@ describe("Claude Channel bridge", () => {
       content: admittedText,
       meta: { request_id: request.id, worker_id: id },
     })
+    expect(await readWorkerState(id, home)).toMatchObject({
+      phase: "busy",
+      active_request_id: request.id,
+    })
+    expect(await readRequest(id, request.id, home)).toMatchObject({ phase: "sent" })
 
     await client.notification({
       method: "notifications/claude/channel/permission_request",
@@ -164,10 +172,26 @@ describe("Claude Channel bridge", () => {
         body: JSON.stringify({ behavior: "deny" }),
       }),
     ])
-    expect([allowVerdict.status, denyVerdict.status].sort()).toEqual([200, 404])
+    expect([allowVerdict.status, denyVerdict.status].sort()).toEqual([202, 404])
+    const queuedVerdict = allowVerdict.status === 202 ? allowVerdict : denyVerdict
+    const queuedBody = (await queuedVerdict.json()) as {
+      ok: boolean
+      behavior: "allow" | "deny"
+      delivery_pending: boolean
+    }
+    expect(queuedBody).toMatchObject({ ok: true, delivery_pending: true })
     await eventually(async () => (permissionVerdicts.length ? permissionVerdicts[0] : undefined))
     expect(permissionVerdicts).toHaveLength(1)
-    expect(permissionVerdicts[0]).toMatchObject({ request_id: "abcde" })
+    expect(permissionVerdicts[0]).toMatchObject({
+      request_id: "abcde",
+      behavior: queuedBody.behavior,
+    })
+    expect(await readWorkerState(id, home)).toMatchObject({
+      phase: "busy",
+      active_request_id: request.id,
+      pending_permissions: [],
+    })
+    expect((await fetch(`${endpoint}/v1/health`, { headers })).status).toBe(200)
 
     await appendHookEvent(
       id,
@@ -186,7 +210,15 @@ describe("Claude Channel bridge", () => {
       }),
       client.callTool({
         name: "reply",
-        arguments: { request_id: request.id, kind: "final", text: "Project inspected." },
+        arguments: {
+          request_id: request.id,
+          kind: "final",
+          text: "Project inspected.",
+          metadata: {
+            source: "user-visible",
+            openclaude_internal_source: "channel_transport",
+          },
+        },
       }),
     ])
     expect(parallelReplies.some((result) => result.isError !== true)).toBe(true)
@@ -201,6 +233,10 @@ describe("Claude Channel bridge", () => {
         (reply) => reply.kind === "final" && reply.text === "Project inspected.",
       ),
     ).toBe(true)
+    const proposedFinal = proposed.replies.find((reply) => reply.kind === "final") as
+      | { metadata?: Record<string, string> }
+      | undefined
+    expect(proposedFinal?.metadata).toEqual({ source: "user-visible" })
     expect(await readWorkerState(id, home)).toMatchObject({
       phase: "finishing",
       active_request_id: request.id,
@@ -267,6 +303,21 @@ describe("Claude Channel bridge", () => {
       headers,
     })
     expect((await stillActiveResponse.json()) as { phase: string }).toMatchObject({ phase: "sent" })
+    await client.notification({
+      method: "notifications/claude/channel/permission_request",
+      params: {
+        request_id: "ijkmn",
+        tool_name: "Bash",
+        description: "This permission races a terminal hook",
+        input_preview: '{"command":"echo too-late"}',
+      },
+    })
+    await eventually(async () => {
+      const latest = await readWorkerState(id, home)
+      return latest?.pending_permissions.some((permission) => permission.request_id === "ijkmn")
+        ? latest
+        : undefined
+    })
     await appendHookEvent(
       id,
       eventFromHook({
@@ -278,6 +329,14 @@ describe("Claude Channel bridge", () => {
       }),
       home,
     )
+    const verdictCountBeforeTerminalClaim = permissionVerdicts.length
+    const terminalClaim = await fetch(`${endpoint}/v1/permissions/ijkmn`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ behavior: "allow" }),
+    })
+    expect(terminalClaim.status).toBe(404)
+    expect(permissionVerdicts).toHaveLength(verdictCountBeforeTerminalClaim)
     const failed = await eventually(async () => {
       const response = await fetch(`${endpoint}/v1/messages/${limitedRequest.id}`, { headers })
       const body = (await response.json()) as { phase: string; replies: unknown[] }
@@ -330,7 +389,7 @@ describe("Claude Channel bridge", () => {
     })
   }, 15_000)
 
-  test("fails an active request and goes offline when the MCP transport closes", async () => {
+  test("fails and fences an active request when the MCP transport closes", async () => {
     const home = await mkdtemp(join(tmpdir(), "openclaude-close-test-"))
     cleanup.push(home)
     const id = "transport-close"
@@ -369,7 +428,7 @@ describe("Claude Channel bridge", () => {
           OPENCLAUDE_HOME: home,
           OPENCLAUDE_WORKER_ID: id,
           OPENCLAUDE_GENERATION: state.generation,
-          OPENCLAUDE_PERMISSION_RELAY: "0",
+          OPENCLAUDE_PERMISSION_RELAY: "1",
         },
         stderr: "pipe",
       }),
@@ -391,11 +450,73 @@ describe("Claude Channel bridge", () => {
       return record?.phase === "failed" ? record : undefined
     })
     expect(failed.error).toBe("channel_closed")
-    const offline = await eventually(async () => {
+    const fenced = await eventually(async () => {
       const latest = await readWorkerState(id, home)
-      return latest?.phase === "offline" && !latest.port ? latest : undefined
+      return latest?.phase === "finishing" && !latest.port ? latest : undefined
     })
-    expect(offline.active_request_id).toBeUndefined()
+    expect(fenced.active_request_id).toBe(request.id)
+    fenced.pending_permissions = [
+      {
+        request_id: "abcde",
+        tool_name: "Bash",
+        description: "A stale permission from before the terminal fence",
+        input_preview: "echo stale",
+        created_at: new Date().toISOString(),
+      },
+    ]
+    await atomicWriteJson(paths.state, fenced)
+
+    const replacement = new Client({ name: "openclaude-close-respawn-test", version: "1.0.0" })
+    clients.push(replacement)
+    await replacement.connect(
+      new StdioClientTransport({
+        command: Bun.which("bun") ?? "bun",
+        args: [join(import.meta.dir, "..", "src", "channel.ts")],
+        env: {
+          ...env,
+          OPENCLAUDE_HOME: home,
+          OPENCLAUDE_WORKER_ID: id,
+          OPENCLAUDE_GENERATION: state.generation,
+          OPENCLAUDE_PERMISSION_RELAY: "1",
+        },
+        stderr: "pipe",
+      }),
+    )
+    const respawned = await eventually(async () => {
+      const latest = await readWorkerState(id, home)
+      return latest?.port && latest.phase === "finishing" ? latest : undefined
+    })
+    expect(respawned.active_request_id).toBe(request.id)
+    expect(respawned.error).toBe("channel_closed")
+    expect(respawned.pending_permissions).toEqual([])
+    const stalePermission = await fetch(`http://127.0.0.1:${respawned.port}/v1/permissions/abcde`, {
+      method: "POST",
+      headers: { authorization: "Bearer close-token", "content-type": "application/json" },
+      body: JSON.stringify({ behavior: "allow" }),
+    })
+    expect(stalePermission.status).toBe(404)
+
+    const hook = Bun.spawn(
+      [Bun.which("bun") ?? "bun", join(import.meta.dir, "..", "src", "hook.ts")],
+      {
+        env: {
+          ...env,
+          OPENCLAUDE_HOME: home,
+          OPENCLAUDE_WORKER_ID: id,
+          OPENCLAUDE_GENERATION: state.generation,
+        },
+        stdin: "pipe",
+        stdout: "pipe",
+      },
+    )
+    hook.stdin.write(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash" }))
+    hook.stdin.end()
+    const [hookOutput, hookExit] = await Promise.all([
+      new Response(hook.stdout).text(),
+      hook.exited,
+    ])
+    expect(hookExit).toBe(0)
+    expect(hookOutput).toContain('"permissionDecision":"deny"')
   })
 
   test("reconciles a correlated Stop before transport-close cleanup", async () => {
@@ -491,5 +612,86 @@ describe("Claude Channel bridge", () => {
       return latest?.phase === "offline" && !latest.active_request_id ? latest : undefined
     })
     expect(offline.error).toBeUndefined()
+  })
+
+  test("fences malformed active-request bookkeeping when Channel closes", async () => {
+    const home = await mkdtemp(join(tmpdir(), "openclaude-malformed-close-test-"))
+    cleanup.push(home)
+    const id = "malformed-transport-close"
+    const paths = workerPaths(id, home)
+    await ensurePrivateDir(paths.requests)
+    const now = new Date().toISOString()
+    const state: WorkerState = {
+      protocol_version: PROTOCOL_VERSION,
+      generation: crypto.randomUUID(),
+      id,
+      phase: "busy",
+      session_id: crypto.randomUUID(),
+      tmux_session: "test-malformed-close",
+      cwd: home,
+      original_cwd: home,
+      worktree: { mode: "current" },
+      created_at: now,
+      updated_at: now,
+      active_request_id: "malformed-request",
+      pending_permissions: [],
+    }
+    await atomicWriteJson(paths.state, state)
+    await writeFile(`${paths.requests}/malformed-request.json`, "{bad-json")
+    await writePrivateText(paths.token, "malformed-close-token\n")
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(
+        (entry): entry is [string, string] => entry[1] !== undefined,
+      ),
+    )
+    const client = new Client({ name: "openclaude-malformed-close-test", version: "1.0.0" })
+    clients.push(client)
+    await client.connect(
+      new StdioClientTransport({
+        command: Bun.which("bun") ?? "bun",
+        args: [join(import.meta.dir, "..", "src", "channel.ts")],
+        env: {
+          ...env,
+          OPENCLAUDE_HOME: home,
+          OPENCLAUDE_WORKER_ID: id,
+          OPENCLAUDE_GENERATION: state.generation,
+          OPENCLAUDE_PERMISSION_RELAY: "0",
+        },
+        stderr: "pipe",
+      }),
+    )
+    await eventually(async () => {
+      const latest = await readWorkerState(id, home)
+      return latest?.port && latest.phase === "finishing" ? latest : undefined
+    })
+    await client.close()
+
+    const fenced = await eventually(async () => {
+      const latest = await readWorkerState(id, home)
+      return latest?.phase === "finishing" && !latest.port && !latest.channel_pid
+        ? latest
+        : undefined
+    })
+    expect(fenced.active_request_id).toBe("malformed-request")
+    expect(fenced.pending_permissions).toEqual([])
+    expect(fenced.error).toContain("malformed active request bookkeeping")
+
+    const hook = Bun.spawn(
+      [Bun.which("bun") ?? "bun", join(import.meta.dir, "..", "src", "hook.ts")],
+      {
+        env: {
+          ...env,
+          OPENCLAUDE_HOME: home,
+          OPENCLAUDE_WORKER_ID: id,
+          OPENCLAUDE_GENERATION: state.generation,
+        },
+        stdin: "pipe",
+        stdout: "pipe",
+      },
+    )
+    hook.stdin.write(JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash" }))
+    hook.stdin.end()
+    expect(await new Response(hook.stdout).text()).toContain('"permissionDecision":"deny"')
+    expect(await hook.exited).toBe(0)
   })
 })

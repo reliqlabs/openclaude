@@ -484,6 +484,7 @@ export function createPickerBroker(options: PickerBrokerOptions): PickerBroker {
     : ["sonnet", "opus", "fable"]
   const session = createPickerSession(options, options.runtime ?? defaultPickerRuntime)
   const token = randomUUID().replaceAll("-", "") + randomUUID().replaceAll("-", "")
+  let closing: Promise<void> | undefined
 
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -543,15 +544,22 @@ export function createPickerBroker(options: PickerBrokerOptions): PickerBroker {
     token,
     providerId,
     models,
-    async close() {
-      if (session.closed) return
+    close() {
+      if (closing) return closing
       // Flip the shutdown fence before awaiting server.stop: session.close()
       // sets `closed` synchronously, so an admission still in flight during the
       // stop window is fenced (ownWorker rejects) instead of delivering one
       // more prompt to a Claude worker after shutdown began.
-      const closing = session.close()
-      await server.stop(true)
-      await closing
+      const operation = (async () => {
+        const sessionClosing = session.close()
+        await server.stop(true)
+        await sessionClosing
+      })()
+      closing = operation
+      void operation.catch(() => {
+        if (closing === operation) closing = undefined
+      })
+      return operation
     },
   }
 }

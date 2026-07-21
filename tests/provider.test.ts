@@ -7,7 +7,8 @@ import {
   pickerRequestId,
   pickerWorkerId,
 } from "../src/opencode/provider.js"
-import { FakePickerRuntime as FakeRuntime } from "./fake-picker-runtime.js"
+import { createAdmissionPool } from "../src/picker/core.js"
+import { FakePickerRuntime as FakeRuntime, snapshot } from "./fake-picker-runtime.js"
 
 const brokers: PickerBroker[] = []
 afterEach(async () => {
@@ -53,6 +54,55 @@ function body(prompt: string, stream = false): string {
 }
 
 describe("OpenClaude picker provider", () => {
+  test("aborts a queued admission promptly without letting a later turn bypass its owner", async () => {
+    const admissions = createAdmissionPool()
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    let firstStarted!: () => void
+    const enteredFirst = new Promise<void>((resolve) => {
+      firstStarted = resolve
+    })
+    const liveSignal = new AbortController().signal
+    const first = admissions.run("shared-worker", liveSignal, async () => {
+      firstStarted()
+      await firstGate
+      return "first"
+    })
+    await enteredFirst
+
+    let abortedTaskRan = false
+    const controller = new AbortController()
+    const second = admissions.run("shared-worker", controller.signal, async () => {
+      abortedTaskRan = true
+      return "second"
+    })
+    let thirdTaskRan = false
+    const third = admissions.run("shared-worker", liveSignal, async () => {
+      thirdTaskRan = true
+      return "third"
+    })
+
+    controller.abort("queued admission cancelled")
+    const cancelled = await Promise.race([
+      second.then(
+        () => "unexpected success",
+        (error) => error,
+      ),
+      Bun.sleep(250).then(() => "timed out"),
+    ])
+    expect(cancelled).toBe("queued admission cancelled")
+    expect(abortedTaskRan).toBe(false)
+    await Bun.sleep(10)
+    expect(thirdTaskRan).toBe(false)
+
+    releaseFirst()
+    expect(await first).toBe("first")
+    expect(await third).toBe("third")
+    expect(thirdTaskRan).toBe(true)
+  })
+
   test("extracts the newest user turn and bootstraps an existing transcript once", () => {
     const turn = extractPickerTurn([
       { role: "system", content: "system" },
@@ -224,7 +274,61 @@ describe("OpenClaude picker provider", () => {
     expect(worker?.online).toBe(false)
   })
 
-  test("close waits for an in-flight admission and stops a worker launched during shutdown", async () => {
+  test("retries transient exact-generation stop failures during shutdown", async () => {
+    const runtime = new FakeRuntime()
+    const broker = makeBroker(runtime)
+    const response = await fetch(`${broker.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: headers(broker),
+      body: body("Do work"),
+    })
+    expect(response.status).toBe(200)
+    const worker = [...runtime.workers.values()][0]
+    if (!worker) throw new Error("expected picker worker")
+
+    const stop = runtime.stopWorker.bind(runtime)
+    let stopCalls = 0
+    runtime.stopWorker = async (...args) => {
+      stopCalls++
+      if (stopCalls < 3) throw new Error("transient tmux failure")
+      return stop(...args)
+    }
+
+    await broker.close()
+    expect(stopCalls).toBe(3)
+    expect(worker.online).toBe(false)
+  })
+
+  test("retains ownership when all bounded shutdown attempts fail", async () => {
+    const runtime = new FakeRuntime()
+    const broker = makeBroker(runtime)
+    const response = await fetch(`${broker.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: headers(broker),
+      body: body("Do work"),
+    })
+    expect(response.status).toBe(200)
+    const worker = [...runtime.workers.values()][0]
+    if (!worker) throw new Error("expected picker worker")
+
+    const stop = runtime.stopWorker.bind(runtime)
+    let stopCalls = 0
+    runtime.stopWorker = async (...args) => {
+      stopCalls++
+      if (stopCalls <= 3) throw new Error("persistent tmux failure")
+      return stop(...args)
+    }
+
+    await expect(broker.close()).rejects.toThrow("failed to stop 1 OpenClaude worker generation")
+    expect(stopCalls).toBe(3)
+    expect(worker.online).toBe(true)
+
+    await broker.close()
+    expect(stopCalls).toBe(4)
+    expect(worker.online).toBe(false)
+  })
+
+  test("close cancels an in-flight admission and stops its worker within the shutdown budget", async () => {
     const runtime = new FakeRuntime()
     runtime.deferStart = true
     const broker = makeBroker(runtime)
@@ -240,15 +344,56 @@ describe("OpenClaude picker provider", () => {
     const worker = [...runtime.workers.values()][0]
     if (!worker) throw new Error("expected a launched picker worker")
 
-    const closing = broker.close()
-    runtime.completeDeferredStart()
-    await closing
+    const startedClosingAt = Date.now()
+    await broker.close()
     await request
 
+    expect(Date.now() - startedClosingAt).toBeLessThan(2_000)
     expect(runtime.stopAttempts).toContainEqual({
       id: worker.id,
       expectedGeneration: worker.generation,
     })
+    expect(worker.online).toBe(false)
+  })
+
+  test("retains a worker returned during close when its first stop fails", async () => {
+    const runtime = new FakeRuntime()
+    let releaseStart!: () => void
+    const startGate = new Promise<void>((resolve) => {
+      releaseStart = resolve
+    })
+    runtime.startWorker = async (options) => {
+      runtime.starts.push(options)
+      const worker = snapshot(options)
+      runtime.workers.set(worker.id, worker)
+      await startGate
+      return worker
+    }
+    const stop = runtime.stopWorker.bind(runtime)
+    let stopCalls = 0
+    runtime.stopWorker = async (...args) => {
+      stopCalls++
+      if (stopCalls === 1) throw new Error("transient tmux failure")
+      return stop(...args)
+    }
+    const broker = makeBroker(runtime)
+    const request = fetch(`${broker.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: headers(broker, { message: "close-race" }),
+      body: body("Do not strand this worker"),
+    }).catch(() => undefined)
+
+    for (let attempt = 0; attempt < 100 && runtime.workers.size === 0; attempt++) {
+      await Bun.sleep(5)
+    }
+    const worker = [...runtime.workers.values()][0]
+    if (!worker) throw new Error("expected a starting picker worker")
+    const closing = broker.close()
+    releaseStart()
+    await closing
+    await request
+
+    expect(stopCalls).toBe(2)
     expect(worker.online).toBe(false)
   })
 
@@ -424,6 +569,54 @@ describe("OpenClaude picker provider", () => {
     })
     expect(next.status).toBe(200)
     expect(runtime.starts.at(-1)).toMatchObject({ resume: false, replace: true })
+  })
+
+  test("does not mask a timeout when its first cleanup attempt fails", async () => {
+    const runtime = new FakeRuntime()
+    runtime.outcome = "pending"
+    const stop = runtime.stopWorker.bind(runtime)
+    let stopCalls = 0
+    runtime.stopWorker = async (...args) => {
+      stopCalls++
+      if (stopCalls === 1) throw new Error("transient tmux failure")
+      return stop(...args)
+    }
+    const broker = makeBroker(runtime)
+
+    const timedOut = await fetch(`${broker.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: headers(broker, { message: "cleanup-failure" }),
+      body: body("Long task"),
+    })
+    expect(timedOut.status).toBe(504)
+    expect(await timedOut.json()).toMatchObject({ error: { code: "turn_timeout" } })
+    expect(stopCalls).toBe(2)
+
+    await broker.close()
+    expect(stopCalls).toBe(3)
+  })
+
+  test("still stops an uncertain picker turn when reset-cursor persistence fails", async () => {
+    const runtime = new FakeRuntime()
+    runtime.outcome = "pending"
+    runtime.writePickerCursor = async () => {
+      throw new Error("cursor storage unavailable")
+    }
+    const broker = makeBroker(runtime)
+    const timedOut = await fetch(`${broker.baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: headers(broker, { message: "cursor-write-failure" }),
+      body: body("Contain this uncertain turn"),
+    })
+    expect(timedOut.status).toBe(504)
+    expect(await timedOut.json()).toMatchObject({ error: { code: "turn_timeout" } })
+    const worker = [...runtime.workers.values()][0]
+    if (!worker) throw new Error("expected picker worker")
+    expect(runtime.stopAttempts).toContainEqual({
+      id: worker.id,
+      expectedGeneration: worker.generation,
+    })
+    expect(worker.online).toBe(false)
   })
 
   test("a stale timeout cannot stop a replacement worker generation", async () => {

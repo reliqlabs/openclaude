@@ -71,6 +71,10 @@ export interface PiAssistantMessage {
   usage: PiUsage
   stopReason: "stop" | "length" | "toolUse" | "error" | "aborted"
   errorMessage?: string
+  /** HTTP-style status used by omp's retry, quota, and authentication classifiers. */
+  errorStatus?: number
+  /** Optional omp AIError bitset. OpenClaude currently supplies errorStatus instead. */
+  errorId?: number
   timestamp: number
 }
 
@@ -129,6 +133,15 @@ export interface PiSimpleStreamOptions {
   /** Selected thinking effort (omp Effort enum value: minimal|low|medium|high|xhigh|max). */
   reasoning?: string
   disableReasoning?: boolean
+  /** omp uses none for handoff and other side requests that must not execute tools. */
+  toolChoice?:
+    | "auto"
+    | "none"
+    | "any"
+    | "required"
+    | { type: "tool"; name: string }
+    | { type: "function"; name: string }
+    | { type: "function"; function: { name: string } }
   [key: string]: unknown
 }
 
@@ -136,6 +149,8 @@ export interface PiThinkingConfig {
   mode: "effort" | "budget" | "google-level" | "anthropic-adaptive" | "anthropic-budget-effort"
   efforts: readonly string[]
   defaultLevel?: string
+  /** Reasoning cannot be disabled for Claude Code; omp should clamp "off" to the minimum effort. */
+  requiresEffort?: boolean
 }
 
 export interface PiProviderModelConfig {

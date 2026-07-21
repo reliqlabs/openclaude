@@ -102,6 +102,20 @@ export interface WorkerState {
   launch?: {
     model?: string
     permission_mode?: "acceptEdits" | "auto" | "manual" | "plan" | "bypass"
+    tools?: string[]
+    strict_mcp_config?: boolean
+    setting_sources?: ClaudeSettingSource[]
+    disable_auto_memory?: boolean
+  }
+  /** Durable fence that makes an interrupted tmux shutdown exactly retryable. */
+  pending_shutdown?: {
+    generation: string
+    fence_generation: string
+    tmux_session: string
+    reason: "worker_stopped" | "worker_restarted"
+    kill_tmux: boolean
+    requested_at: string
+    last_error?: string
   }
   error?: string
 }
@@ -160,8 +174,22 @@ export interface StartWorkerOptions {
   resume?: boolean
   replace?: boolean
   acceptDevelopmentChannelRisk?: boolean
+  /** Explicitly answer Claude Code's workspace-trust prompt for this launch. */
+  acceptWorkspaceTrust?: boolean
+  /** Restrict Claude Code's built-in tools. Passed as one comma-separated --tools value. */
+  tools?: string[]
+  /** Ignore every MCP server except the explicit OpenClaude Channel configuration. */
+  strictMcpConfig?: boolean
+  /** Filesystem setting sources Claude may load; [] excludes user/project/local discovery. */
+  settingSources?: ClaudeSettingSource[]
+  /** Disable Claude's per-project auto-memory prompt injection for isolated workers. */
+  disableAutoMemory?: boolean
+  /** Cancel startup while waiting for lifecycle serialization or Claude to come online. */
+  signal?: AbortSignal
   owner?: PickerWorkerOwner
   /** Atomic admission fence used by callers that scoped an existing worker before launching. */
   expectedPreviousGeneration?: string | null
   home?: string
 }
+
+export type ClaudeSettingSource = "user" | "project" | "local"

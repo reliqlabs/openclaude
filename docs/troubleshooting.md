@@ -8,7 +8,7 @@ openclaude status --json
 openclaude list --json
 ```
 
-`doctor` checks Bun, Claude Code, tmux, Git, OpenCode, the supported Claude version, Claude authentication, and runtime-directory access. JSON output is useful for local inspection, but redact paths, account details, prompts, replies, tokens, and tool inputs before sharing it.
+`doctor` checks Bun, Claude Code, tmux, Git, installed OpenCode/omp host versions, the supported Claude version, Claude authentication, and runtime-directory access. Its omp credential advisory follows `OMP_PROFILE`/`PI_PROFILE`, `PI_CODING_AGENT_DIR`, and OMP's migrated `XDG_DATA_HOME` layout rather than assuming the default database. JSON output is useful for local inspection, but redact paths, account details, prompts, replies, tokens, and tool inputs before sharing it.
 
 ## Plugin or models do not appear
 

@@ -263,7 +263,7 @@ describe("project-scoped named workers", () => {
     expect(askCount).toBe(0)
   })
 
-  test("configured bypass still prompts and named starts carry an atomic absence fence", async () => {
+  test("configured launch risks still prompt and named starts carry an atomic absence fence", async () => {
     const local = await mkdtemp(join(tmpdir(), "openclaude-configured-bypass-"))
     cleanup.push(local)
     let current: WorkerSnapshot | undefined
@@ -284,7 +284,16 @@ describe("project-scoped named workers", () => {
         throw new Error("unexpected permission decision")
       },
       async sendMessage() {
-        throw new Error("unexpected message")
+        const now = new Date().toISOString()
+        return {
+          protocol_version: PROTOCOL_VERSION,
+          id: "request-configured-risk",
+          text: "do work",
+          phase: "working",
+          created_at: now,
+          updated_at: now,
+          replies: [],
+        }
       },
       async stopWorker() {
         throw new Error("unexpected stop")
@@ -297,6 +306,7 @@ describe("project-scoped named workers", () => {
     const hooks = await server({ directory: local } as never, {
       autoStart: false,
       permissionMode: "bypass",
+      acceptDevelopmentChannelRisk: true,
     })
     const selected = (
       hooks.tool as unknown as Record<
@@ -306,26 +316,64 @@ describe("project-scoped named workers", () => {
     ).claude_worker
     if (!selected) throw new Error("missing claude_worker tool")
     const asks: unknown[] = []
+    const abort = new AbortController().signal
+    const context = {
+      directory: local,
+      abort,
+      metadata() {},
+      async ask(input: unknown) {
+        asks.push(input)
+      },
+    }
     await selected.execute(
       { action: "start", worker: "configured-bypass" } as never,
-      {
-        directory: local,
-        abort: new AbortController().signal,
-        metadata() {},
-        async ask(input: unknown) {
-          asks.push(input)
-        },
-      } as never,
+      context as never,
     )
 
     expect(asks).toHaveLength(1)
     expect(asks[0]).toMatchObject({
       permission: "claude_worker_dangerous",
-      metadata: { worker: "configured-bypass", risks: ["bypass_permissions"] },
+      metadata: {
+        worker: "configured-bypass",
+        risks: ["bypass_permissions", "accept_development_channel"],
+      },
     })
     expect(launched).toMatchObject({
       permissionMode: "bypass",
+      acceptDevelopmentChannelRisk: true,
       expectedPreviousGeneration: null,
     })
+    expect((launched as StartWorkerOptions | undefined)?.signal).toBe(abort)
+
+    current = undefined
+    launched = undefined
+    asks.length = 0
+    const send = (
+      hooks.tool as unknown as Record<
+        string,
+        { execute(args: never, context: never): Promise<unknown> }
+      >
+    ).claude_send
+    if (!send) throw new Error("missing claude_send tool")
+    await send.execute(
+      {
+        worker: "configured-send",
+        prompt: "do work",
+        start_if_missing: true,
+        wait_seconds: 0,
+      } as never,
+      context as never,
+    )
+    expect(asks[0]).toMatchObject({
+      metadata: {
+        worker: "configured-send",
+        risks: ["bypass_permissions", "accept_development_channel"],
+      },
+    })
+    expect(launched).toMatchObject({
+      acceptDevelopmentChannelRisk: true,
+      expectedPreviousGeneration: null,
+    })
+    expect((launched as StartWorkerOptions | undefined)?.signal).toBe(abort)
   })
 })

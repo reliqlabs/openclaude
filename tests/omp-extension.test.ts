@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { configFromEnv } from "../src/omp/extension.js"
+import { configFromEnv, hasOmpPickerFlag } from "../src/omp/extension.js"
 
 describe("omp extension config", () => {
   test("defaults are safe and picker is off", () => {
@@ -41,6 +41,17 @@ describe("omp extension config", () => {
     const config = configFromEnv({ OPENCLAUDE_PICKER: "1", OPENCLAUDE_PERMISSION_MODE: "manual" })
     expect(config.picker).toBe(true)
     expect(config.permissionMode).toBe("manual")
+  })
+
+  test("matches omp boolean flags without scanning positional text after --", () => {
+    expect(hasOmpPickerFlag(["omp", "--openclaude-picker"])).toBe(true)
+    // omp treats every registered boolean --flag=<value> spelling as true.
+    expect(hasOmpPickerFlag(["omp", "--openclaude-picker=false"])).toBe(true)
+    expect(hasOmpPickerFlag(["omp", "--openclaude-picker=anything"])).toBe(true)
+    expect(hasOmpPickerFlag(["omp", "--openclaude-picker="])).toBe(true)
+    expect(hasOmpPickerFlag(["omp", "--openclaude-picker-extra"])).toBe(false)
+    expect(hasOmpPickerFlag(["omp", "--", "--openclaude-picker"])).toBe(false)
+    expect(hasOmpPickerFlag(["omp", "--", "--openclaude-picker=false"])).toBe(false)
   })
 
   test("rejects invalid values", () => {

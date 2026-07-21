@@ -84,8 +84,12 @@ export const defaultPickerRuntime: PickerRuntime = {
 export interface PickerCoreOptions {
   directory: string
   worktreeMode: WorktreeMode
-  permissionMode: "bypass"
+  permissionMode: "bypass" | "plan"
   acceptDevelopmentChannelRisk: true
+  tools?: string[]
+  strictMcpConfig?: boolean
+  settingSources?: StartWorkerOptions["settingSources"]
+  disableAutoMemory?: boolean
   waitSeconds: number
   home?: string
   cancelGraceMs?: number
@@ -108,10 +112,9 @@ export interface PickerTurnInput {
    * this turn's prompt is delivered. Used to apply per-turn worker settings
    * (e.g. Claude Code thinking effort) that must be in place before the turn.
    * Skipped when a matching request already exists (a retry reuses the prior
-   * turn's settings). Failures are swallowed so a settings hiccup never fails
-   * the turn.
+   * turn's settings). Failures reject admission before any prompt is sent.
    */
-  prepare?: () => Promise<void>
+  prepare?: (generation: string, signal: AbortSignal) => Promise<void>
 }
 
 export interface AdmittedTurn {
@@ -162,7 +165,62 @@ export interface CompletionPool {
 }
 
 export interface AdmissionPool {
-  run<T>(key: string, task: () => Promise<T>): Promise<T>
+  run<T>(key: string, signal: AbortSignal, task: () => Promise<T>): Promise<T>
+}
+
+const WORKER_STOP_ATTEMPTS = 3
+
+/** Retry one generation-fenced stop through transient lifecycle failures. */
+export async function stopWorkerGenerationWithRetry<T>(stop: () => Promise<T>): Promise<T> {
+  let lastError: unknown
+  for (let attempt = 1; attempt <= WORKER_STOP_ATTEMPTS; attempt++) {
+    try {
+      return await stop()
+    } catch (error) {
+      lastError = error
+      if (attempt < WORKER_STOP_ATTEMPTS) await Bun.sleep(25 * attempt)
+    }
+  }
+  throw lastError
+}
+
+/**
+ * Stop every exact worker generation in an ownership map. Successful targets
+ * are removed immediately; failures stay owned and are retried so shutdown
+ * never forgets a worker merely because tmux had a transient error.
+ */
+export async function stopOwnedWorkerGenerations(
+  owned: Map<string, string>,
+  stop: (id: string, generation: string) => Promise<unknown>,
+): Promise<void> {
+  let failures: unknown[] = []
+  for (let attempt = 1; attempt <= WORKER_STOP_ATTEMPTS; attempt++) {
+    const targets = [...owned]
+    if (!targets.length) return
+    const results = await Promise.allSettled(
+      targets.map(([id, generation]) => stop(id, generation)),
+    )
+    failures = []
+    for (let index = 0; index < targets.length; index++) {
+      const target = targets[index]
+      const result = results[index]
+      if (!target || !result) continue
+      const [id, generation] = target
+      if (result.status === "fulfilled") {
+        if (owned.get(id) === generation) owned.delete(id)
+      } else if (owned.get(id) === generation) {
+        failures.push(result.reason)
+      }
+    }
+    if (!owned.size) return
+    if (attempt < WORKER_STOP_ATTEMPTS) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 25 * attempt))
+    }
+  }
+  throw new AggregateError(
+    failures,
+    `failed to stop ${owned.size} OpenClaude worker generation${owned.size === 1 ? "" : "s"}`,
+  )
 }
 
 export class PickerError extends Error {
@@ -311,6 +369,27 @@ async function existingRequest(
   }
 }
 
+function sameOptionalSet(left: string[] | undefined, right: string[] | undefined): boolean {
+  if (!left || !right) return left === right
+  return JSON.stringify([...left].sort()) === JSON.stringify([...right].sort())
+}
+
+function samePickerLaunchPolicy(
+  snapshot: WorkerSnapshot,
+  model: string,
+  options: PickerCoreOptions,
+): boolean {
+  const launch = snapshot.launch
+  return (
+    launch?.model === model &&
+    launch.permission_mode === options.permissionMode &&
+    sameOptionalSet(launch.tools, options.tools) &&
+    launch.strict_mcp_config === (options.strictMcpConfig ? true : undefined) &&
+    sameOptionalSet(launch.setting_sources, options.settingSources) &&
+    launch.disable_auto_memory === (options.disableAutoMemory ? true : undefined)
+  )
+}
+
 export async function admitTurn(
   input: PickerTurnInput,
   options: PickerCoreOptions,
@@ -331,6 +410,14 @@ export async function admitTurn(
       resume: mode !== "fresh",
       replace: mode !== "resume",
       acceptDevelopmentChannelRisk: options.acceptDevelopmentChannelRisk,
+      // Picker mode is an explicit unattended opt-in. Unlike named workers,
+      // its model transport has no UI in which to answer workspace trust.
+      acceptWorkspaceTrust: true,
+      ...(options.tools !== undefined ? { tools: options.tools } : {}),
+      ...(options.strictMcpConfig ? { strictMcpConfig: true } : {}),
+      ...(options.settingSources !== undefined ? { settingSources: options.settingSources } : {}),
+      ...(options.disableAutoMemory ? { disableAutoMemory: true } : {}),
+      signal: input.signal,
       owner,
       expectedPreviousGeneration,
       ...(options.home ? { home: options.home } : {}),
@@ -339,7 +426,8 @@ export async function admitTurn(
     return launched
   }
 
-  const initial = await runtime.workerSnapshot(workerId, options.home)
+  let initial = await runtime.workerSnapshot(workerId, options.home)
+  let policyReset = false
   if (initial) {
     const sameOwner =
       initial.owner?.kind === owner.kind &&
@@ -355,17 +443,43 @@ export async function admitTurn(
       )
     }
     await ownWorker(initial)
+    if (!samePickerLaunchPolicy(initial, model, options)) {
+      const initialGeneration = initial.generation
+      const stopped = await stopWorkerGenerationWithRetry(() =>
+        runtime.stopWorker(workerId, options.home, initialGeneration),
+      )
+      if (!stopped) {
+        throw new PickerError(
+          `worker ${workerId} changed while its picker launch policy was being replaced`,
+          503,
+          "worker_unavailable",
+        )
+      }
+      initial = stopped
+      policyReset = true
+    }
   }
   const needsReset = Boolean(
     initial &&
-      (initial.picker_cursor?.reset_required ||
+      (policyReset ||
+        initial.picker_cursor?.reset_required ||
         !initial.picker_cursor ||
         initial.picker_cursor.transcript_hash !== prefixHash),
   )
   let worker = initial
   let startedFresh = false
   if (!worker?.online) {
-    worker = await launch(needsReset ? "fresh" : "resume", initial?.generation ?? null)
+    // A retained non-starting generation can still own a live tmux after its
+    // Channel bridge crashes. Resume-without-replace deliberately refuses that
+    // shape; restart the exact generation so manager cleanup fences the old
+    // process before resuming its Claude session. A genuinely starting worker
+    // may simply need its existing startup prompt/bridge to finish.
+    const recoveryMode = needsReset
+      ? "fresh"
+      : initial && initial.phase !== "starting"
+        ? "restart"
+        : "resume"
+    worker = await launch(recoveryMode, initial?.generation ?? null)
     startedFresh = needsReset
     if (!worker.online && !needsReset) worker = await launch("restart", worker.generation)
   }
@@ -398,11 +512,7 @@ export async function admitTurn(
       startedFresh = true
     }
     if (input.prepare) {
-      try {
-        await input.prepare()
-      } catch {
-        // Per-turn settings are best-effort; never fail the turn over them.
-      }
+      await input.prepare(worker.generation, input.signal)
     }
     const prompt = !initial || needsReset || startedFresh ? input.bootstrap : input.latest
     try {
@@ -435,7 +545,7 @@ export async function admitTurn(
         // Local delivery can win the race with a cancelled request. Treat a
         // non-conflict transport failure as uncertain and fence this exact
         // generation before allowing the visible conversation to continue.
-        await resetTurn(
+        await resetTurnAfterFailure(
           {
             workerId,
             requestId,
@@ -445,6 +555,7 @@ export async function admitTurn(
           },
           options,
           runtime,
+          error,
         )
         throw error
       }
@@ -474,20 +585,56 @@ export async function admitTurn(
 export function createAdmissionPool(): AdmissionPool {
   const tails = new Map<string, Promise<void>>()
   return {
-    async run<T>(key: string, task: () => Promise<T>): Promise<T> {
+    async run<T>(key: string, signal: AbortSignal, task: () => Promise<T>): Promise<T> {
       const previous = tails.get(key) ?? Promise.resolve()
-      let release!: () => void
+      let releaseGate!: () => void
       const turn = new Promise<void>((resolve) => {
-        release = resolve
+        releaseGate = resolve
       })
       const tail = previous.then(() => turn)
       tails.set(key, tail)
-      await previous
+      let released = false
+      const release = () => {
+        if (released) return
+        released = true
+        releaseGate()
+        const cleanup = () => {
+          if (tails.get(key) === tail) tails.delete(key)
+        }
+        void tail.then(cleanup, cleanup)
+      }
       try {
+        if (signal.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError")
+        await new Promise<void>((resolve, reject) => {
+          let settled = false
+          const cleanup = () => signal.removeEventListener("abort", onAbort)
+          const onAbort = () => {
+            if (settled) return
+            settled = true
+            cleanup()
+            reject(signal.reason ?? new DOMException("aborted", "AbortError"))
+          }
+          signal.addEventListener("abort", onAbort, { once: true })
+          void previous.then(
+            () => {
+              if (settled) return
+              settled = true
+              cleanup()
+              resolve()
+            },
+            (error) => {
+              if (settled) return
+              settled = true
+              cleanup()
+              reject(error)
+            },
+          )
+          if (signal.aborted) onAbort()
+        })
+        if (signal.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError")
         return await task()
       } finally {
         release()
-        if (tails.get(key) === tail) tails.delete(key)
       }
     },
   }
@@ -498,20 +645,67 @@ async function resetTurn(
   options: PickerCoreOptions,
   runtime: PickerRuntime,
 ): Promise<void> {
-  const reset = await runtime.writePickerCursor(
-    turn.workerId,
-    turn.generation,
-    {
-      transcript_hash: turn.prefixHash,
-      last_request_id: turn.requestId,
-      reset_required: true,
-      updated_at: new Date().toISOString(),
-    },
-    turn.expectedCursor,
-    options.home,
-  )
-  if (!reset) return
-  await runtime.stopWorker(turn.workerId, options.home, turn.generation)
+  const failures: unknown[] = []
+  let stopGeneration = false
+  try {
+    stopGeneration = await runtime.writePickerCursor(
+      turn.workerId,
+      turn.generation,
+      {
+        transcript_hash: turn.prefixHash,
+        last_request_id: turn.requestId,
+        reset_required: true,
+        updated_at: new Date().toISOString(),
+      },
+      turn.expectedCursor,
+      options.home,
+    )
+  } catch (error) {
+    // Cursor persistence is uncertain. Contain the exact generation anyway;
+    // bookkeeping failure must not leave an abandoned native-tool turn alive.
+    failures.push(error)
+    stopGeneration = true
+  }
+  if (stopGeneration) {
+    const pending = new Map([[turn.workerId, turn.generation]])
+    try {
+      await stopOwnedWorkerGenerations(pending, (id, generation) =>
+        runtime.stopWorker(id, options.home, generation),
+      )
+    } catch (error) {
+      failures.push(error)
+    }
+  }
+  if (failures.length === 1) throw failures[0]
+  if (failures.length > 1) {
+    throw new AggregateError(failures, "failed to persist and contain picker turn reset")
+  }
+}
+
+async function resetTurnAfterFailure(
+  turn: ResettableTurn,
+  options: PickerCoreOptions,
+  runtime: PickerRuntime,
+  originalError: unknown,
+): Promise<never> {
+  try {
+    await resetTurn(turn, options, runtime)
+  } catch (cleanupError) {
+    // The original transport/timeout/cancellation is the provider contract.
+    // Retain cleanup diagnostics as a cause while ownership stays registered
+    // for close() to retry the exact generation.
+    if (originalError instanceof Error && !("cause" in originalError)) {
+      try {
+        Object.defineProperty(originalError, "cause", {
+          value: cleanupError,
+          configurable: true,
+        })
+      } catch {
+        // A frozen error still remains the primary failure.
+      }
+    }
+  }
+  throw originalError
 }
 
 async function finishTurn(
@@ -560,12 +754,13 @@ async function finishTurn(
     } else if (turn.cursorAction === "reset") {
       await resetTurn(turn, options, runtime)
     }
+    if (signal.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError")
     const snapshot = await runtime.workerSnapshot(turn.workerId, options.home)
-    const usage = usageFrom(snapshot)
+    if (signal.aborted) throw signal.reason ?? new DOMException("aborted", "AbortError")
+    const usage = snapshot?.generation === turn.generation ? usageFrom(snapshot) : undefined
     return { record, text, ...(usage ? { usage } : {}) }
   } catch (error) {
-    await resetTurn(turn, options, runtime)
-    throw error
+    return resetTurnAfterFailure(turn, options, runtime, error)
   }
 }
 
@@ -643,6 +838,10 @@ export function createCompletionPool(
 export interface PickerSession {
   admit(input: PickerTurnInput): Promise<AdmittedTurn>
   acquire(turn: AdmittedTurn): CompletionLease
+  /** Retain a verified same-owner generation so close can retry containment. */
+  retainWorker(id: string, generation: string): void
+  /** Stop and forget one worker generation owned by this session. */
+  releaseWorker(id: string, generation: string): Promise<void>
   close(): Promise<void>
   readonly closed: boolean
 }
@@ -655,14 +854,19 @@ export function createPickerSession(
   const completions = createCompletionPool(options, runtime)
   const ownedWorkers = new Map<string, string>()
   const inflightAdmissions = new Set<Promise<AdmittedTurn>>()
+  const lifecycle = new AbortController()
   let closed = false
+  let closing: Promise<void> | undefined
 
   const ownWorker = async (worker: WorkerSnapshot): Promise<void> => {
+    ownedWorkers.set(worker.id, worker.generation)
     if (closed) {
-      await runtime.stopWorker(worker.id, options.home, worker.generation)
+      await stopWorkerGenerationWithRetry(() =>
+        runtime.stopWorker(worker.id, options.home, worker.generation),
+      )
+      if (ownedWorkers.get(worker.id) === worker.generation) ownedWorkers.delete(worker.id)
       throw new PickerError("OpenClaude picker is shutting down", 503, "broker_closed")
     }
-    ownedWorkers.set(worker.id, worker.generation)
   }
 
   return {
@@ -675,8 +879,9 @@ export function createPickerSession(
           new PickerError("OpenClaude picker is shutting down", 503, "broker_closed"),
         )
       }
-      const admission = admissions.run(input.workerId, () =>
-        admitTurn(input, options, runtime, ownWorker),
+      const signal = AbortSignal.any([input.signal, lifecycle.signal])
+      const admission = admissions.run(input.workerId, signal, () =>
+        admitTurn({ ...input, signal }, options, runtime, ownWorker),
       )
       inflightAdmissions.add(admission)
       admission.catch(() => undefined).finally(() => inflightAdmissions.delete(admission))
@@ -685,17 +890,45 @@ export function createPickerSession(
     acquire(turn) {
       return completions.acquire(turn)
     },
-    async close() {
-      if (closed) return
-      closed = true
-      await Promise.allSettled([...inflightAdmissions])
-      await completions.close()
-      await Promise.allSettled(
-        [...ownedWorkers].map(([id, generation]) =>
-          runtime.stopWorker(id, options.home, generation),
-        ),
+    retainWorker(id, generation) {
+      ownedWorkers.set(id, generation)
+    },
+    async releaseWorker(id, generation) {
+      if (ownedWorkers.get(id) !== generation) return
+      const stopped = await stopWorkerGenerationWithRetry(() =>
+        runtime.stopWorker(id, options.home, generation),
       )
-      ownedWorkers.clear()
+      if (!stopped) {
+        const latest = await runtime.workerSnapshot(id, options.home)
+        if (latest) {
+          throw new PickerError(
+            `worker ${id} changed before generation ${generation} could be released`,
+            503,
+            "worker_unavailable",
+          )
+        }
+      }
+      if (ownedWorkers.get(id) === generation) ownedWorkers.delete(id)
+    },
+    close() {
+      if (!closed) {
+        closed = true
+        lifecycle.abort(new DOMException("OpenClaude picker closed", "AbortError"))
+      }
+      if (closing) return closing
+      const operation = (async () => {
+        await Promise.allSettled([completions.close(), ...inflightAdmissions])
+        await stopOwnedWorkerGenerations(ownedWorkers, (id, generation) =>
+          runtime.stopWorker(id, options.home, generation),
+        )
+      })()
+      closing = operation
+      void operation.catch(() => {
+        // Keep failed entries and allow an explicit later close() call to
+        // retry a failure that persisted through the bounded first pass.
+        if (closing === operation) closing = undefined
+      })
+      return operation
     },
   }
 }

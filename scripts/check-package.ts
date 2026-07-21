@@ -1,5 +1,6 @@
 import { access, readFile } from "node:fs/promises"
 import { join } from "node:path"
+import { pathToFileURL } from "node:url"
 
 const root = join(import.meta.dir, "..")
 const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as {
@@ -7,6 +8,7 @@ const manifest = JSON.parse(await readFile(join(root, "package.json"), "utf8")) 
   private?: boolean
   bin?: Record<string, string>
   exports?: Record<string, string | Record<string, string>>
+  omp?: { extensions?: string[] }
 }
 
 const errors: string[] = []
@@ -39,11 +41,37 @@ if (manifest.name !== "@reliqlabs/openclaude") {
 }
 if (manifest.private === true) errors.push("package.json is private")
 
+const ompExport = manifest.exports?.["./omp"]
+const ompImport = ompExport && typeof ompExport === "object" ? ompExport.import : undefined
+const ompTypes = ompExport && typeof ompExport === "object" ? ompExport.types : undefined
+if (ompImport !== "./dist/omp/extension.js") {
+  errors.push(`unexpected ./omp import export: ${ompImport ?? "missing"}`)
+}
+if (ompTypes !== "./dist/omp/extension.d.ts") {
+  errors.push(`unexpected ./omp types export: ${ompTypes ?? "missing"}`)
+}
+if (manifest.omp?.extensions?.length !== 1 || manifest.omp.extensions[0] !== ompImport) {
+  errors.push("omp.extensions must contain exactly the public ./omp import target")
+}
+
 for (const path of requiredFiles) {
   try {
     await access(join(root, path))
   } catch {
     errors.push(`missing build or publication file: ${path}`)
+  }
+}
+
+if (ompImport) {
+  try {
+    const extension = (await import(pathToFileURL(join(root, ompImport)).href)) as {
+      default?: unknown
+    }
+    if (typeof extension.default !== "function") {
+      errors.push("./omp does not default-export an omp extension function")
+    }
+  } catch (error) {
+    errors.push(`could not import ./omp: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
 

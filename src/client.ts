@@ -29,9 +29,25 @@ async function assertWorkerGeneration(
   }
 }
 
+async function bindWorkerGeneration(
+  workerId: string,
+  expectedGeneration: string | undefined,
+  home?: string,
+): Promise<string> {
+  const state = await workerSnapshot(workerId, home)
+  if (!state) throw new Error(`Unknown OpenClaude worker: ${workerId}`)
+  if (expectedGeneration !== undefined && state.generation !== expectedGeneration) {
+    throw new OpenClaudeWorkerChangedError(
+      `OpenClaude worker ${workerId} was stopped or replaced during this operation`,
+    )
+  }
+  return expectedGeneration ?? state.generation
+}
+
 interface Connection {
   baseUrl: string
   token: string
+  generation: string
 }
 
 async function connection(
@@ -41,14 +57,23 @@ async function connection(
 ): Promise<Connection> {
   const state = await workerSnapshot(workerId, home)
   if (!state) throw new Error(`Unknown OpenClaude worker: ${workerId}`)
-  await assertWorkerGeneration(workerId, expectedGeneration, home)
+  if (expectedGeneration !== undefined && state.generation !== expectedGeneration) {
+    throw new OpenClaudeWorkerChangedError(
+      `OpenClaude worker ${workerId} was stopped or replaced during this operation`,
+    )
+  }
   if (!state.online || !state.port) {
     throw new Error(
       `OpenClaude worker ${workerId} is offline. Attach with: tmux attach -t ${state.tmux_session}`,
     )
   }
   const token = (await readFile(workerPaths(workerId, home).token, "utf8")).trim()
-  return { baseUrl: `http://127.0.0.1:${state.port}`, token }
+  // Bind the state snapshot and per-generation token in that order. If a
+  // replacement happened before this assertion, reject before transport; if
+  // it happens after, the old token cannot authenticate to the new bridge.
+  const generation = expectedGeneration ?? state.generation
+  await assertWorkerGeneration(workerId, generation, home)
+  return { baseUrl: `http://127.0.0.1:${state.port}`, token, generation }
 }
 
 async function api<T>(
@@ -58,7 +83,7 @@ async function api<T>(
   home?: string,
   expectedGeneration?: string,
 ): Promise<T> {
-  const { baseUrl, token } = await connection(workerId, home, expectedGeneration)
+  const { baseUrl, token, generation } = await connection(workerId, home, expectedGeneration)
   const response = await fetch(`${baseUrl}${pathname}`, {
     ...init,
     headers: {
@@ -75,7 +100,7 @@ async function api<T>(
         : response.statusText
     throw new OpenClaudeHttpError(detail, response.status, body)
   }
-  await assertWorkerGeneration(workerId, expectedGeneration, home)
+  await assertWorkerGeneration(workerId, generation, home)
   return body as T
 }
 
@@ -110,21 +135,35 @@ export async function getRequest(
   requestId: string,
   options: { home?: string; signal?: AbortSignal; expectedGeneration?: string } = {},
 ): Promise<RequestRecord> {
+  if (options.signal?.aborted) {
+    throw options.signal.reason ?? new DOMException("The operation was aborted", "AbortError")
+  }
+  const generation = await bindWorkerGeneration(workerId, options.expectedGeneration, options.home)
+  if (options.signal?.aborted) {
+    throw options.signal.reason ?? new DOMException("The operation was aborted", "AbortError")
+  }
   try {
     return await api<RequestRecord>(
       workerId,
       `/v1/messages/${encodeURIComponent(requestId)}`,
       options.signal ? { signal: options.signal } : {},
       options.home,
-      options.expectedGeneration,
+      generation,
     )
   } catch (error) {
     if (error instanceof OpenClaudeWorkerChangedError) throw error
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException("The operation was aborted", "AbortError")
+    }
+    if (error instanceof DOMException && error.name === "AbortError") throw error
     if (!(error instanceof OpenClaudeHttpError)) {
-      await assertWorkerGeneration(workerId, options.expectedGeneration, options.home)
+      await assertWorkerGeneration(workerId, generation, options.home)
       const record = await readRequest(workerId, requestId, options.home)
       if (record) {
-        await assertWorkerGeneration(workerId, options.expectedGeneration, options.home)
+        if (options.signal?.aborted) {
+          throw options.signal.reason ?? new DOMException("The operation was aborted", "AbortError")
+        }
+        await assertWorkerGeneration(workerId, generation, options.home)
         return record
       }
     }
@@ -150,11 +189,13 @@ export async function waitForRequest(
   const pollMs = options.pollMs ?? 500
   const deadline = Date.now() + timeoutMs
   let replyCount = -1
+  const generation = await bindWorkerGeneration(workerId, options.expectedGeneration, options.home)
+  const boundOptions = { ...options, expectedGeneration: generation }
 
   while (true) {
     if (options.signal?.aborted) throw options.signal.reason ?? new Error("Aborted")
     await options.onBeforePoll?.()
-    const record = await getRequest(workerId, requestId, options)
+    const record = await getRequest(workerId, requestId, boundOptions)
     await options.onPoll?.(record)
     if (record.replies.length !== replyCount) {
       replyCount = record.replies.length
@@ -162,7 +203,25 @@ export async function waitForRequest(
     }
     if (["completed", "needs_input", "failed"].includes(record.phase)) return record
     if (Date.now() >= deadline) return record
-    await Bun.sleep(pollMs)
+    if (!options.signal) {
+      await Bun.sleep(pollMs)
+    } else {
+      const signal = options.signal
+      await new Promise<void>((resolve, reject) => {
+        const completed = () => {
+          signal.removeEventListener("abort", aborted)
+          resolve()
+        }
+        const timeout = setTimeout(completed, pollMs)
+        const aborted = () => {
+          clearTimeout(timeout)
+          signal.removeEventListener("abort", aborted)
+          reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError"))
+        }
+        signal.addEventListener("abort", aborted, { once: true })
+        if (signal.aborted) aborted()
+      })
+    }
   }
 }
 
@@ -187,13 +246,34 @@ export async function decidePermission(
 
 export async function waitForOnline(
   workerId: string,
-  options: { timeoutMs?: number; home?: string } = {},
+  options: { timeoutMs?: number; home?: string; signal?: AbortSignal } = {},
 ): Promise<WorkerSnapshot | undefined> {
   const deadline = Date.now() + (options.timeoutMs ?? 10_000)
   do {
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new DOMException("The operation was aborted", "AbortError")
+    }
     const snapshot = await workerSnapshot(workerId, options.home)
     if (snapshot?.online) return snapshot
-    await Bun.sleep(200)
+    if (options.signal) {
+      const signal = options.signal
+      await new Promise<void>((resolve, reject) => {
+        const completed = () => {
+          signal.removeEventListener("abort", aborted)
+          resolve()
+        }
+        const timeout = setTimeout(completed, 200)
+        const aborted = () => {
+          clearTimeout(timeout)
+          signal.removeEventListener("abort", aborted)
+          reject(signal.reason ?? new DOMException("The operation was aborted", "AbortError"))
+        }
+        signal.addEventListener("abort", aborted, { once: true })
+        if (signal.aborted) aborted()
+      })
+    } else {
+      await Bun.sleep(200)
+    }
   } while (Date.now() < deadline)
   return workerSnapshot(workerId, options.home)
 }

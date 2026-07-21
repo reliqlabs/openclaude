@@ -1,10 +1,11 @@
 import { OpenClaudeHttpError } from "../client.js"
 import { attachCommand } from "../manager.js"
 import { formatRequest, formatWorker } from "../shared/format.js"
+import { permissionIdentity } from "../shared/permission.js"
 import { ProjectWorkerAccess, unavailableWorkerMessage } from "../shared/project-workers.js"
 import { workerId } from "../shared/worker-id.js"
 import { defaultWorkerRuntime, type WorkerRuntime } from "../shared/worker-runtime.js"
-import type { WorktreeMode } from "../types.js"
+import type { PermissionRequest, WorktreeMode } from "../types.js"
 import type { PiDialogOptions, PiExtensionAPI, PiExtensionContext, PiZodType } from "./pi-types.js"
 
 export interface OmpToolsConfig {
@@ -133,12 +134,13 @@ async function decideBehavior(
   state: RelayState,
   ctx: PiExtensionContext,
   worker: string,
-  permission: { request_id: string; tool_name: string; description: string; input_preview: string },
+  permission: PermissionRequest,
+  permissionKey: string,
   signal: AbortSignal | undefined,
 ): Promise<"allow" | "deny"> {
-  const cached = state.decisions.get(permission.request_id)
+  const cached = state.decisions.get(permissionKey)
   if (cached) return cached
-  const inFlight = state.prompts.get(permission.request_id)
+  const inFlight = state.prompts.get(permissionKey)
   if (inFlight) return inFlight
   const prompt = (async (): Promise<"allow" | "deny"> => {
     // Fail closed: without an interactive surface (print/RPC/subagents) a
@@ -159,13 +161,13 @@ async function decideBehavior(
       .catch(() => false)
     return allowed ? "allow" : "deny"
   })()
-  state.prompts.set(permission.request_id, prompt)
+  state.prompts.set(permissionKey, prompt)
   try {
     const behavior = await prompt
-    state.decisions.set(permission.request_id, behavior)
+    state.decisions.set(permissionKey, behavior)
     return behavior
   } finally {
-    state.prompts.delete(permission.request_id)
+    state.prompts.delete(permissionKey)
   }
 }
 
@@ -180,22 +182,39 @@ async function relayPendingPermissions(
   const latest = await access.require(worker)
   if (latest.generation !== expectedGeneration) throw new Error(unavailableWorkerMessage(worker))
   const state = relayStateFor(worker, expectedGeneration)
+  const activeKeys = new Set(latest.pending_permissions.map(permissionIdentity))
+  for (const key of state.handled) {
+    if (!activeKeys.has(key)) state.handled.delete(key)
+  }
+  for (const key of state.decisions.keys()) {
+    if (!activeKeys.has(key) && !state.prompts.has(key)) state.decisions.delete(key)
+  }
   for (const permission of latest.pending_permissions) {
-    if (state.handled.has(permission.request_id)) continue
-    const behavior = await decideBehavior(state, ctx, worker, permission, signal)
+    const permissionKey = permissionIdentity(permission)
+    if (state.handled.has(permissionKey)) continue
+    const behavior = await decideBehavior(state, ctx, worker, permission, permissionKey, signal)
+    // Claim delivery before awaiting transport so concurrent pollers cannot
+    // enqueue the same allow/deny twice. Release the claim on cancellation as
+    // well: Channel claims permission ids atomically, so a retry either applies
+    // the cached verdict or observes that the permission already disappeared.
+    if (state.handled.has(permissionKey)) continue
+    state.handled.add(permissionKey)
     try {
       await runtime.decidePermission(worker, permission.request_id, behavior, {
         ...(signal ? { signal } : {}),
         expectedGeneration,
       })
-      state.handled.add(permission.request_id)
     } catch (error) {
-      if (signal?.aborted) throw error
+      if (signal?.aborted) {
+        state.handled.delete(permissionKey)
+        throw error
+      }
       // A stale or unknown permission id is terminal: the worker already moved
       // past it, so stop re-delivering. Other transport errors retry next poll.
       if (error instanceof OpenClaudeHttpError && error.status === 404) {
-        state.handled.add(permission.request_id)
+        continue
       }
+      state.handled.delete(permissionKey)
     }
   }
 }
@@ -280,6 +299,7 @@ export function registerWorkerTools(
       const replace = optionalBoolean(args, "replace") ?? false
       const fresh = optionalBoolean(args, "fresh") ?? false
       const acceptRisk = optionalBoolean(args, "accept_development_channel_risk")
+      const effectiveAcceptRisk = acceptRisk ?? config.acceptDevelopmentChannelRisk
       const permissionMode =
         optionalEnum(args, "permission_mode", PERMISSION_MODES) ?? config.permissionMode
       const model = optionalString(args, "model") ?? config.model
@@ -292,7 +312,7 @@ export function registerWorkerTools(
         id,
         [
           permissionMode === "bypass" ? "bypass_permissions" : undefined,
-          acceptRisk ? "accept_development_channel" : undefined,
+          effectiveAcceptRisk ? "accept_development_channel" : undefined,
           replace ? "replace_worker" : undefined,
           worktreePath ? `external_path:${worktreePath}` : undefined,
         ].filter((risk): risk is string => Boolean(risk)),
@@ -309,7 +329,8 @@ export function registerWorkerTools(
         ...(permissionMode ? { permissionMode } : {}),
         replace,
         resume: !fresh,
-        acceptDevelopmentChannelRisk: acceptRisk ?? config.acceptDevelopmentChannelRisk,
+        acceptDevelopmentChannelRisk: effectiveAcceptRisk,
+        ...(signal ? { signal } : {}),
         expectedPreviousGeneration: previous?.generation ?? null,
       })
       const setup = worker.online
@@ -352,7 +373,10 @@ export function registerWorkerTools(
         await confirmLaunchRisks(
           ctx,
           id,
-          permissionMode === "bypass" ? ["bypass_permissions"] : [],
+          [
+            permissionMode === "bypass" ? "bypass_permissions" : undefined,
+            config.acceptDevelopmentChannelRisk ? "accept_development_channel" : undefined,
+          ].filter((risk): risk is string => Boolean(risk)),
           signal,
         )
         worker = await runtime.startWorker({
@@ -362,6 +386,7 @@ export function registerWorkerTools(
           ...(permissionMode ? { permissionMode: permissionMode as PermissionMode } : {}),
           ...(config.model ? { model: config.model } : {}),
           acceptDevelopmentChannelRisk: config.acceptDevelopmentChannelRisk,
+          ...(signal ? { signal } : {}),
           expectedPreviousGeneration: worker?.generation ?? null,
         })
       }

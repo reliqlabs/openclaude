@@ -81,6 +81,7 @@ class FakeToolsRuntime extends FakePickerRuntime implements WorkerRuntime {
     requestId: string
     behavior: "allow" | "deny"
   }> = []
+  abortNextPermission: AbortController | undefined
 
   async listWorkerSnapshots(): Promise<WorkerSnapshot[]> {
     return [...this.workers.values()]
@@ -91,6 +92,12 @@ class FakeToolsRuntime extends FakePickerRuntime implements WorkerRuntime {
     requestId: string,
     behavior: "allow" | "deny",
   ): Promise<{ ok: true; request_id: string; behavior: "allow" | "deny" }> {
+    if (this.abortNextPermission) {
+      const controller = this.abortNextPermission
+      this.abortNextPermission = undefined
+      controller.abort(new DOMException("permission delivery aborted", "AbortError"))
+      throw controller.signal.reason
+    }
     this.permissionDecisions.push({ workerId, requestId, behavior })
     const worker = this.workers.get(workerId)
     if (worker) {
@@ -207,6 +214,31 @@ describe("OpenClaude omp worker tools", () => {
     expect(runtime.starts).toHaveLength(0)
   })
 
+  test("configured development-Channel consent is gated for worker and send auto-starts", async () => {
+    const runtime = new FakeToolsRuntime()
+    const { pi, tools } = fakePi()
+    registerWorkerTools(pi, { ...config, acceptDevelopmentChannelRisk: true }, runtime)
+    const send = tools.get("claude_send")
+    const worker = tools.get("claude_worker")
+    if (!send || !worker) throw new Error("worker tools not registered")
+    const headless = fakeContext(false)
+
+    await expect(
+      send.execute("t1", { prompt: "Do work" }, undefined, undefined, headless.ctx),
+    ).rejects.toThrow("accept_development_channel")
+    await expect(
+      worker.execute("t2", { action: "start" }, undefined, undefined, headless.ctx),
+    ).rejects.toThrow("accept_development_channel")
+    expect(runtime.starts).toHaveLength(0)
+
+    const interactive = fakeContext(true)
+    const controller = new AbortController()
+    await worker.execute("t3", { action: "start" }, controller.signal, undefined, interactive.ctx)
+    expect(interactive.confirms[0]?.message).toContain("accept_development_channel")
+    expect(runtime.starts[0]).toMatchObject({ acceptDevelopmentChannelRisk: true })
+    expect(runtime.starts[0]?.signal).toBe(controller.signal)
+  })
+
   test("relays pending Claude permissions through confirm and fails closed headless", async () => {
     const runtime = new FakeToolsRuntime()
     const originalWait = runtime.waitForRequest.bind(runtime)
@@ -247,6 +279,51 @@ describe("OpenClaude omp worker tools", () => {
       requestId: "fghij",
       behavior: "deny",
     })
+
+    await Bun.sleep(2)
+    const reused = await runWithPermission(false, [], "abcde", "Third job reuses a short id")
+    expect(reused.context.confirms).toHaveLength(0)
+    expect(runtime.permissionDecisions.at(-1)).toMatchObject({
+      requestId: "abcde",
+      behavior: "deny",
+    })
+  })
+
+  test("retries a pending permission when delivery aborts before Channel claims it", async () => {
+    const runtime = new FakeToolsRuntime()
+    const id = workerId(undefined, undefined, "/repo")
+    const worker = snapshot({ id, cwd: "/repo" })
+    worker.pending_permissions = [pendingPermission("abcde")]
+    runtime.workers.set(id, worker)
+    const request = await runtime.sendMessage(id, "Continue after permission", {
+      expectedGeneration: worker.generation,
+    })
+    const { pi, tools } = fakePi()
+    registerWorkerTools(pi, config, runtime)
+    const wait = tools.get("claude_wait")
+    if (!wait) throw new Error("claude_wait not registered")
+    const context = fakeContext(true, { confirmResults: [true] })
+    const first = new AbortController()
+    runtime.abortNextPermission = first
+
+    await expect(
+      wait.execute("t1", { request_id: request.id }, first.signal, undefined, context.ctx),
+    ).rejects.toThrow("permission delivery aborted")
+    expect(worker.pending_permissions).toHaveLength(1)
+    expect(runtime.permissionDecisions).toHaveLength(0)
+
+    const result = await wait.execute(
+      "t2",
+      { request_id: request.id },
+      undefined,
+      undefined,
+      context.ctx,
+    )
+    expect(resultText(result)).toContain("Claude handled: Continue after permission")
+    expect(runtime.permissionDecisions).toEqual([
+      { workerId: id, requestId: "abcde", behavior: "allow" },
+    ])
+    expect(context.confirms).toHaveLength(1)
   })
 
   test("claude_permission allow requires confirmation; deny does not", async () => {

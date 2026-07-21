@@ -92,6 +92,8 @@ jobs:
             const api = await import("@reliqlabs/openclaude")
             const server = await import("@reliqlabs/openclaude/server")
             const tui = await import("@reliqlabs/openclaude/tui")
+            const omp = await import("@reliqlabs/openclaude/omp")
             if (typeof api.startWorker !== "function") throw new Error("missing root API")
             if (!server.default || !tui.default) throw new Error("missing plugin export")
+            if (typeof omp.default !== "function") throw new Error("missing omp extension export")
           '

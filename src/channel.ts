@@ -8,6 +8,7 @@ import { z } from "zod"
 import packageMetadata from "../package.json"
 import { withWorkerLock } from "./runtime/lock.js"
 import { workerPaths } from "./runtime/paths.js"
+import { inferRequestPromptId, reconcileActiveRequestFromHooks } from "./runtime/reconcile.js"
 import {
   readRecentEvents,
   readRequest,
@@ -21,7 +22,6 @@ import {
   type PermissionRequest,
   PROTOCOL_VERSION,
   type ReplyKind,
-  type RequestPhase,
   type RequestRecord,
   type WorkerState,
 } from "./types.js"
@@ -31,6 +31,19 @@ if (!configuredWorkerId) throw new Error("OPENCLAUDE_WORKER_ID is required")
 const workerId: string = configuredWorkerId
 const generation = process.env.OPENCLAUDE_GENERATION
 if (!generation) throw new Error("OPENCLAUDE_GENERATION is required")
+
+const testNotificationTimeoutMs =
+  process.env.NODE_ENV === "test"
+    ? Number.parseInt(process.env.OPENCLAUDE_TEST_NOTIFICATION_TIMEOUT_MS ?? "", 10)
+    : Number.NaN
+const notificationTimeoutMs =
+  Number.isSafeInteger(testNotificationTimeoutMs) && testNotificationTimeoutMs > 0
+    ? testNotificationTimeoutMs
+    : 10_000
+const testNotificationDrainDelayMs =
+  process.env.NODE_ENV === "test"
+    ? Number.parseInt(process.env.OPENCLAUDE_TEST_NOTIFICATION_DRAIN_DELAY_MS ?? "", 10)
+    : Number.NaN
 
 const paths = workerPaths(workerId)
 const token = (await readFile(paths.token, "utf8")).trim()
@@ -89,14 +102,21 @@ const mcp = new Server(
 
 class NotificationTimeoutError extends Error {}
 
-async function sendNotification(
-  notification: Parameters<typeof mcp.notification>[0],
-  timeoutMs = 10_000,
+function queueNotification(notification: Parameters<typeof mcp.notification>[0]): Promise<void> {
+  const sent = mcp.notification(notification)
+  return Number.isSafeInteger(testNotificationDrainDelayMs) && testNotificationDrainDelayMs > 0
+    ? sent.then(() => Bun.sleep(testNotificationDrainDelayMs))
+    : sent
+}
+
+async function awaitNotification(
+  delivery: Promise<void>,
+  timeoutMs = notificationTimeoutMs,
 ): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     await Promise.race([
-      mcp.notification(notification),
+      delivery,
       new Promise<never>((_, reject) => {
         timer = setTimeout(
           () => reject(new NotificationTimeoutError("Claude MCP transport stopped draining")),
@@ -107,6 +127,14 @@ async function sendNotification(
   } finally {
     if (timer) clearTimeout(timer)
   }
+}
+
+async function sendNotification(
+  notification: Parameters<typeof mcp.notification>[0],
+  timeoutMs = notificationTimeoutMs,
+): Promise<void> {
+  const delivery = queueNotification(notification)
+  await awaitNotification(delivery, timeoutMs)
 }
 
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
@@ -142,16 +170,34 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   ],
 }))
 
-const terminalPhase: Record<Exclude<ReplyKind, "progress">, RequestPhase> = {
-  final: "completed",
-  question: "needs_input",
-  error: "failed",
-}
-
 function isTerminalReply(
   reply: ClaudeReply,
 ): reply is ClaudeReply & { kind: Exclude<ReplyKind, "progress"> } {
   return reply.kind !== "progress"
+}
+
+function requestIsTerminal(record: RequestRecord | undefined): boolean {
+  return Boolean(
+    !record ||
+      record.phase === "finishing" ||
+      ["completed", "needs_input", "failed"].includes(record.phase) ||
+      record.replies.some(isTerminalReply),
+  )
+}
+
+async function reconcileBeforePermission(draft: WorkerState): Promise<boolean> {
+  try {
+    if (!(await reconcileActiveRequestFromHooks(draft))) return false
+    await writeWorkerState(draft)
+    return true
+  } catch (error) {
+    if (!draft.active_request_id) return false
+    draft.pending_permissions = []
+    draft.phase = "finishing"
+    draft.error = `Permission blocked because active request reconciliation failed: ${error instanceof Error ? error.message : String(error)}`
+    await writeWorkerState(draft)
+    return true
+  }
 }
 
 mcp.setRequestHandler(CallToolRequestSchema, (request) =>
@@ -205,7 +251,10 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
       args?.metadata && typeof args.metadata === "object"
         ? Object.fromEntries(
             Object.entries(args.metadata as Record<string, unknown>)
-              .filter(([, value]) => typeof value === "string")
+              .filter(
+                ([key, value]) =>
+                  typeof value === "string" && !key.startsWith("openclaude_internal_"),
+              )
               .map(([key, value]) => [key, String(value).slice(0, 1_000)]),
           )
         : undefined
@@ -215,7 +264,11 @@ mcp.setRequestHandler(CallToolRequestSchema, (request) =>
       created_at: new Date().toISOString(),
       ...(metadata && Object.keys(metadata).length ? { metadata } : {}),
     }
-    const promptId = await inferPromptId(record)
+    const promptId = inferRequestPromptId(
+      draft,
+      record,
+      await readRecentEvents(workerId, undefined, 100),
+    )
     if (promptId) record.prompt_id = promptId
     record.replies.push(reply)
     // A terminal reply is not observable completion until Claude emits the
@@ -256,19 +309,48 @@ if (relayPermissions) {
       ...params,
       created_at: new Date().toISOString(),
     }
-    await updateState((draft) => {
+    const disposition = await withCurrentGeneration(async (draft) => {
+      if (await reconcileBeforePermission(draft)) return "deny" as const
       if (
         !activeAtReceipt ||
         draft.active_request_id !== activeAtReceipt ||
         draft.phase === "finishing"
-      )
-        return
+      ) {
+        return "deny" as const
+      }
+      try {
+        const active = await readRequest(workerId, activeAtReceipt)
+        if (requestIsTerminal(active)) {
+          draft.pending_permissions = []
+          draft.phase = "finishing"
+          draft.error = active?.error ?? "permission_ignored_for_terminal_request"
+          await writeWorkerState(draft)
+          return "deny" as const
+        }
+      } catch (error) {
+        draft.pending_permissions = []
+        draft.phase = "finishing"
+        draft.error = `Permission ignored for malformed active request bookkeeping: ${error instanceof Error ? error.message : String(error)}`
+        await writeWorkerState(draft)
+        return "deny" as const
+      }
       draft.pending_permissions = draft.pending_permissions.filter(
         (entry) => entry.request_id !== params.request_id,
       )
       draft.pending_permissions.push(permission)
       draft.phase = "waiting_permission"
+      await writeWorkerState(draft)
+      return "queued" as const
     })
+    if (disposition === "deny") {
+      // PreToolUse has already run when Claude asks for permission. Explicitly
+      // deny a late/stale request so a terminal turn cannot hang forever and a
+      // previously approved native tool can never resume after its lease ends.
+      await sendNotification({
+        method: "notifications/claude/channel/permission",
+        params: { request_id: params.request_id, behavior: "deny" },
+      }).catch(() => undefined)
+    }
   })
 }
 
@@ -396,6 +478,13 @@ http = Bun.serve({
               },
             })
           } catch (error) {
+            if (error instanceof NotificationTimeoutError) {
+              // The MCP stdio transport has already accepted the complete
+              // notification into its writable queue; its promise only waits
+              // for drain. Treat this as queued admission, keep the turn
+              // active, and let the single in-flight write finish normally.
+              return json(admission.record, 202)
+            }
             const message = error instanceof Error ? error.message : String(error)
             await withCurrentGeneration(async (draft) => {
               if (draft.active_request_id !== requestId) return
@@ -410,15 +499,12 @@ http = Bun.serve({
                 })
                 await writeRequest(workerId, record)
               }
-              delete draft.active_request_id
               draft.pending_permissions = []
+              delete draft.active_request_id
               draft.phase = "error"
               draft.error = message
               await writeWorkerState(draft)
             }).catch(() => undefined)
-            if (error instanceof NotificationTimeoutError) {
-              setTimeout(() => void shutdown().finally(() => process.exit(1)), 0)
-            }
             throw error
           }
           return json(admission.record, 202)
@@ -443,40 +529,85 @@ http = Bun.serve({
         }
         const permissionId = permissionMatch[1]
         const claim = await withCurrentGeneration(async (draft) => {
+          if (await reconcileBeforePermission(draft)) return undefined
           const permission = draft.pending_permissions.find(
             (entry) => entry.request_id === permissionId,
           )
-          if (!permission || !draft.active_request_id) return undefined
+          if (!permission || !draft.active_request_id || draft.phase === "finishing") {
+            return undefined
+          }
           const turn = draft.active_request_id
+          try {
+            const active = await readRequest(workerId, turn)
+            if (requestIsTerminal(active)) {
+              draft.pending_permissions = []
+              draft.phase = "finishing"
+              draft.error = active?.error ?? "permission_rejected_for_terminal_request"
+              await writeWorkerState(draft)
+              return undefined
+            }
+          } catch (error) {
+            draft.pending_permissions = []
+            draft.phase = "finishing"
+            draft.error = `Permission rejected for malformed active request bookkeeping: ${error instanceof Error ? error.message : String(error)}`
+            await writeWorkerState(draft)
+            return undefined
+          }
           draft.pending_permissions = draft.pending_permissions.filter(
             (entry) => entry.request_id !== permissionId,
           )
-          draft.phase = "busy"
+          draft.phase = draft.pending_permissions.length ? "waiting_permission" : "busy"
           await writeWorkerState(draft)
-          return { permission, turn }
+          // Queue the complete verdict while the same worker lock still
+          // linearizes this claim ahead of any Stop hook. The transport call
+          // synchronously writes before returning its drain Promise; only the
+          // drain wait happens outside the lock.
+          const delivery = queueNotification({
+            method: "notifications/claude/channel/permission",
+            params: { request_id: permissionId, behavior },
+          })
+          return { permission, turn, delivery }
         })
         if (!claim) {
           return json({ error: "permission request is stale or unknown" }, 404)
         }
         try {
-          await sendNotification({
-            method: "notifications/claude/channel/permission",
-            params: { request_id: permissionId, behavior },
-          })
+          await awaitNotification(claim.delivery)
         } catch (error) {
+          if (error instanceof NotificationTimeoutError) {
+            // The verdict is already queued exactly once. Keep its claim
+            // consumed so a retry cannot enqueue a conflicting decision, and
+            // report accepted/pending while Claude's stdio transport drains.
+            return json(
+              { ok: true, request_id: permissionId, behavior, delivery_pending: true },
+              202,
+            )
+          }
           await withCurrentGeneration(async (draft) => {
-            if (
-              draft.active_request_id === claim.turn &&
-              !draft.pending_permissions.some((entry) => entry.request_id === permissionId)
-            ) {
+            if (draft.active_request_id !== claim.turn) return
+            if (await reconcileBeforePermission(draft)) return
+            try {
+              const active = await readRequest(workerId, claim.turn)
+              if (draft.phase === "finishing" || requestIsTerminal(active)) {
+                draft.pending_permissions = []
+                draft.phase = "finishing"
+                draft.error = active?.error ?? "permission_not_restored_for_terminal_request"
+                await writeWorkerState(draft)
+                return
+              }
+            } catch (readError) {
+              draft.pending_permissions = []
+              draft.phase = "finishing"
+              draft.error = `Permission not restored for malformed active request bookkeeping: ${readError instanceof Error ? readError.message : String(readError)}`
+              await writeWorkerState(draft)
+              return
+            }
+            if (!draft.pending_permissions.some((entry) => entry.request_id === permissionId)) {
               draft.pending_permissions.push(claim.permission)
               draft.phase = "waiting_permission"
-              await writeWorkerState(draft)
             }
+            await writeWorkerState(draft)
           }).catch(() => undefined)
-          if (error instanceof NotificationTimeoutError) {
-            setTimeout(() => void shutdown().finally(() => process.exit(1)), 0)
-          }
           throw error
         }
         return json({ ok: true, request_id: permissionId, behavior })
@@ -489,12 +620,32 @@ http = Bun.serve({
   },
 })
 
-await updateState((draft) => {
-  draft.phase = draft.active_request_id ? "busy" : "idle"
+await withCurrentGeneration(async (draft) => {
+  const active = draft.active_request_id
+    ? await readRequest(workerId, draft.active_request_id).catch(() => undefined)
+    : undefined
+  const activeIsFenced = Boolean(
+    draft.active_request_id &&
+      (!active ||
+        draft.phase === "finishing" ||
+        active.phase === "finishing" ||
+        ["completed", "needs_input", "failed"].includes(active.phase) ||
+        active.replies.some(isTerminalReply)),
+  )
+  draft.phase = activeIsFenced
+    ? "finishing"
+    : draft.active_request_id
+      ? draft.pending_permissions.length
+        ? "waiting_permission"
+        : "busy"
+      : "idle"
+  if (activeIsFenced) draft.pending_permissions = []
   draft.channel_pid = process.pid
   draft.port = http?.port ?? 0
   draft.last_seen_at = new Date().toISOString()
-  delete draft.error
+  if (activeIsFenced && active?.error) draft.error = active.error
+  else if (!activeIsFenced) delete draft.error
+  await writeWorkerState(draft)
 })
 
 heartbeat = setInterval(() => {
@@ -515,128 +666,22 @@ heartbeat = setInterval(() => {
 
 let reconcilePromise: Promise<void> | undefined
 
-async function inferPromptId(record: RequestRecord): Promise<string | undefined> {
-  if (record.prompt_id) return record.prompt_id
-  const candidates = (await readRecentEvents(workerId, undefined, 100)).filter(
-    (event) =>
-      Boolean(event.prompt_id) &&
-      Date.parse(event.captured_at) >= Date.parse(record.created_at) &&
-      (!event.session_id || event.session_id === state.session_id) &&
-      event.prompt_id !== state.last_completed_prompt_id,
-  )
-  const replyTool = candidates
-    .toReversed()
-    .find(
-      (event) =>
-        event.hook_event_name === "PreToolUse" && event.tool_name === "mcp__openclaude__reply",
-    )
-  return replyTool?.prompt_id ?? candidates[0]?.prompt_id
-}
-
 async function reconcileTerminalHook(): Promise<void> {
   if (reconcilePromise) return reconcilePromise
   reconcilePromise = withCurrentGeneration(async (draft) => {
-    const requestId = draft.active_request_id
-    if (!requestId) return
-    const record = await readRequest(workerId, requestId)
-    if (!record) return
-    const promptId = await inferPromptId(record)
-    if (promptId && record.prompt_id !== promptId) {
-      record.prompt_id = promptId
-      await writeRequest(workerId, record)
+    try {
+      if (await reconcileActiveRequestFromHooks(draft)) await writeWorkerState(draft)
+    } catch (error) {
+      // Corrupt request bookkeeping cannot be allowed to crash a same-
+      // generation Channel back into Claude's ordinary tool loop. Retain the
+      // active pointer for manager repair, but fence every native tool.
+      if (draft.active_request_id) {
+        draft.phase = "finishing"
+        draft.pending_permissions = []
+        draft.error = `Could not reconcile malformed active request bookkeeping: ${error instanceof Error ? error.message : String(error)}`
+        await writeWorkerState(draft)
+      }
     }
-    const terminal = (await readRecentEvents(workerId, undefined, 100))
-      .toReversed()
-      .find(
-        (event) =>
-          (event.hook_event_name === "StopFailure" || event.hook_event_name === "Stop") &&
-          Date.parse(event.captured_at) >= Date.parse(record.created_at) &&
-          (!event.session_id || event.session_id === draft.session_id) &&
-          Boolean(event.prompt_id) &&
-          event.prompt_id === promptId &&
-          event.prompt_id !== draft.last_completed_prompt_id,
-      )
-    if (!terminal) return
-
-    if (terminal.hook_event_name === "StopFailure") {
-      const reason = terminal.error ?? "unknown"
-      const detail = terminal.error_details ? ` (${terminal.error_details})` : ""
-      const text =
-        reason === "rate_limit"
-          ? "Claude Code hit its session rate limit before it could answer. See Claude usage status for the reset time."
-          : `Claude Code could not complete the request: ${reason}${detail}`
-      record.phase = "failed"
-      record.error = reason
-      record.replies.push({ kind: "error", text, created_at: new Date().toISOString() })
-      await writeRequest(workerId, record)
-      delete draft.active_request_id
-      if (promptId) draft.last_completed_prompt_id = promptId
-      draft.pending_permissions = []
-      draft.phase = "error"
-      draft.error = reason
-      await writeWorkerState(draft)
-      return
-    }
-
-    const terminalReply = record.replies.toReversed().find(isTerminalReply)
-    if (terminalReply) {
-      record.phase = terminalPhase[terminalReply.kind]
-      if (terminalReply.kind === "error") record.error = terminalReply.text.slice(0, 4_000)
-      else delete record.error
-      await writeRequest(workerId, record)
-      delete draft.active_request_id
-      if (promptId) draft.last_completed_prompt_id = promptId
-      draft.pending_permissions = []
-      draft.phase = record.phase === "failed" ? "error" : "idle"
-      if (record.error) draft.error = record.error
-      else delete draft.error
-      await writeWorkerState(draft)
-      return
-    }
-
-    if (["completed", "needs_input", "failed"].includes(record.phase)) {
-      delete draft.active_request_id
-      if (promptId) draft.last_completed_prompt_id = promptId
-      draft.pending_permissions = []
-      draft.phase = record.phase === "failed" ? "error" : "idle"
-      if (record.error) draft.error = record.error
-      else delete draft.error
-      await writeWorkerState(draft)
-      return
-    }
-
-    if (terminal.message_delta) {
-      record.phase = "completed"
-      record.replies.push({
-        kind: "final",
-        text: terminal.message_delta,
-        created_at: new Date().toISOString(),
-        metadata: { fallback: "stop_hook" },
-      })
-      await writeRequest(workerId, record)
-      delete draft.active_request_id
-      if (promptId) draft.last_completed_prompt_id = promptId
-      draft.pending_permissions = []
-      draft.phase = "idle"
-      delete draft.error
-      await writeWorkerState(draft)
-      return
-    }
-
-    record.phase = "failed"
-    record.error = "missing_channel_reply"
-    record.replies.push({
-      kind: "error",
-      text: "Claude Code stopped without sending a Channel reply. Attach to the worker to inspect the session, then send a new request.",
-      created_at: new Date().toISOString(),
-    })
-    await writeRequest(workerId, record)
-    delete draft.active_request_id
-    if (promptId) draft.last_completed_prompt_id = promptId
-    draft.pending_permissions = []
-    draft.phase = "error"
-    draft.error = "missing_channel_reply"
-    await writeWorkerState(draft)
   })
   try {
     await reconcilePromise
@@ -657,21 +702,30 @@ function shutdown(): Promise<void> {
       await withCurrentGeneration(async (draft) => {
         const requestId = draft.active_request_id
         if (requestId) {
-          const record = await readRequest(workerId, requestId)
-          if (record && !["completed", "needs_input", "failed"].includes(record.phase)) {
-            record.phase = "failed"
-            record.error = "channel_closed"
-            record.replies.push({
-              kind: "error",
-              text: "The Claude Channel transport closed before this request completed.",
-              created_at: new Date().toISOString(),
-            })
-            await writeRequest(workerId, record)
+          try {
+            const record = await readRequest(workerId, requestId)
+            if (record && !["completed", "needs_input", "failed"].includes(record.phase)) {
+              record.phase = "failed"
+              record.error = "channel_closed"
+              record.replies.push({
+                kind: "error",
+                text: "The Claude Channel transport closed before this request completed.",
+                created_at: new Date().toISOString(),
+                metadata: { openclaude_internal_source: "channel_transport" },
+              })
+              await writeRequest(workerId, record)
+              draft.error = record.error
+            }
+          } catch (error) {
+            draft.error = `Channel closed with malformed active request bookkeeping: ${error instanceof Error ? error.message : String(error)}`
           }
-          delete draft.active_request_id
         }
         draft.pending_permissions = []
-        draft.phase = "offline"
+        // If a request was active when transport disappeared, Claude may still
+        // be running inside tmux. Keep the same-generation lease fenced so its
+        // PreToolUse hook denies late native-tool activity until manager stop
+        // or restart performs exact-generation cleanup.
+        draft.phase = requestId ? "finishing" : "offline"
         draft.last_seen_at = new Date().toISOString()
         delete draft.port
         delete draft.channel_pid

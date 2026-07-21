@@ -18,6 +18,7 @@ export {
 } from "./manager.js"
 export type {
   ClaudeReply,
+  ClaudeSettingSource,
   ClaudeStatus,
   HookEvent,
   PermissionRequest,

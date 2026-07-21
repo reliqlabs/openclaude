@@ -26,6 +26,12 @@ export function snapshot(options: StartWorkerOptions): WorkerSnapshot {
     launch: {
       ...(options.model ? { model: options.model } : {}),
       ...(options.permissionMode ? { permission_mode: options.permissionMode } : {}),
+      ...(options.tools !== undefined ? { tools: [...options.tools] } : {}),
+      ...(options.strictMcpConfig ? { strict_mcp_config: true } : {}),
+      ...(options.settingSources !== undefined
+        ? { setting_sources: [...options.settingSources] }
+        : {}),
+      ...(options.disableAutoMemory ? { disable_auto_memory: true } : {}),
     },
     online: true,
     status: {
@@ -81,8 +87,23 @@ export class FakePickerRuntime implements PickerRuntime {
     const worker = snapshot(options)
     this.workers.set(options.id, worker)
     if (this.deferStart) {
-      await new Promise<void>((resolve) => {
-        this.resolveDeferredStart = resolve
+      await new Promise<void>((resolve, reject) => {
+        const finished = () => {
+          options.signal?.removeEventListener("abort", aborted)
+          this.resolveDeferredStart = undefined
+          resolve()
+        }
+        const aborted = () => {
+          options.signal?.removeEventListener("abort", aborted)
+          this.resolveDeferredStart = undefined
+          this.stopAttempts.push({ id: worker.id, expectedGeneration: worker.generation })
+          worker.online = false
+          worker.phase = "offline"
+          reject(options.signal?.reason ?? new DOMException("aborted", "AbortError"))
+        }
+        this.resolveDeferredStart = finished
+        options.signal?.addEventListener("abort", aborted, { once: true })
+        if (options.signal?.aborted) aborted()
       })
     }
     return worker

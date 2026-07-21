@@ -69,18 +69,30 @@ export function configFromEnv(env: Record<string, string | undefined>): OmpExten
   }
 }
 
+/** Mirror omp's registered boolean-flag parsing during extension startup. */
+export function hasOmpPickerFlag(argv: readonly string[]): boolean {
+  for (const argument of argv) {
+    if (argument === "--") break
+    if (argument === "--openclaude-picker" || argument.startsWith("--openclaude-picker=")) {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * OpenClaude extension for Oh-My-Pi. Worker tools, the /claude command, and
  * status surfaces register unconditionally; picker mode is opt-in because it
- * grants standing consent to Claude's development-Channel warning and runs
- * picker workers with bypass permissions (a model provider cannot pause for
- * Claude's native permission UI). Mirrors the OpenCode plugin's gating.
+ * grants standing consent to Claude's development-Channel warning and to
+ * bypass permissions when omp grants mutation-capable main tools (a model
+ * provider cannot pause for Claude's native permission UI). Reduced lanes use
+ * plan mode and exact tool lists. Mirrors the OpenCode plugin's gating.
  */
 const extension = (pi: PiExtensionAPI): void => {
   const config = configFromEnv(Bun.env)
   pi.registerFlag("openclaude-picker", {
     description:
-      "Expose openclaude/{sonnet,opus,fable} as models; picker workers run Claude with --dangerously-skip-permissions in the current checkout over the research-preview Channel",
+      "Expose openclaude/{sonnet,opus,fable} as models; mutation-capable main grants run Claude with --dangerously-skip-permissions in the current checkout over the research-preview Channel",
     type: "boolean",
     default: false,
   })
@@ -104,15 +116,13 @@ const extension = (pi: PiExtensionAPI): void => {
   // registrations before the first session_start), but omp applies CLI flag
   // values only after every factory runs, so pi.getFlag returns the registered
   // default here. Read argv directly for the opt-in.
-  const flagPassed = Bun.argv.some(
-    (arg) => arg === "--openclaude-picker" || arg === "--openclaude-picker=true",
-  )
+  const flagPassed = hasOmpPickerFlag(Bun.argv)
   const pickerRequested = config.picker || flagPassed
   if (!pickerRequested) return
 
   // Enabling picker mode is the single opt-in. Its two preconditions are not
   // independent choices: a model provider's streamSimple has no UI handle to
-  // relay Claude's permission prompts (so picker workers must run bypass), and
+  // relay Claude's permission prompts (so mutation-capable grants need bypass), and
   // they auto-start with no terminal to answer the research-preview Channel
   // warning (so the development-channel risk must be accepted). Both are
   // hard-set for picker workers in createOmpPickerProvider and never leak to the
@@ -129,7 +139,7 @@ const extension = (pi: PiExtensionAPI): void => {
     if (noticed || !ctx.hasUI) return
     noticed = true
     ctx.ui.notify(
-      "OpenClaude picker is on: openclaude/{sonnet,opus,fable} run the real Claude Code CLI with --dangerously-skip-permissions in this checkout, over Anthropic's research-preview Channel. The claude_* worker tools are unaffected.",
+      "OpenClaude picker is on: mutation-capable main grants run the real Claude Code CLI with --dangerously-skip-permissions in this checkout over Anthropic's research-preview Channel; reduced/no-tools/advisor grants are restricted. The claude_* worker tools are unaffected.",
       "warning",
     )
   })

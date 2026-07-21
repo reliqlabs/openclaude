@@ -365,9 +365,15 @@ async function commandSend(parsed: ParsedArgs): Promise<RequestRecord> {
   const rawMessage = parsed.positionals.slice(1).join(" ")
   const text = rawMessage === "-" || !rawMessage ? await stdinText() : rawMessage
   if (!text) throw new Error("Message is empty")
-  const record = await sendMessage(id, text)
+  const worker = await workerSnapshot(id)
+  if (!worker) throw new Error(`Unknown OpenClaude worker: ${id}`)
+  const generation = worker.generation
+  const record = await sendMessage(id, text, { expectedGeneration: generation })
   if (enabled(parsed, "no-wait")) return record
-  return waitForRequest(id, record.id, { timeoutMs: timeoutSeconds(parsed) * 1_000 })
+  return waitForRequest(id, record.id, {
+    timeoutMs: timeoutSeconds(parsed) * 1_000,
+    expectedGeneration: generation,
+  })
 }
 
 async function main(): Promise<void> {

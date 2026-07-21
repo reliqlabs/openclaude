@@ -2,6 +2,21 @@ import { digest, PickerError } from "../picker/core.js"
 import type { PiContext, PiMessage, PiTextContent, PiUserContent } from "./pi-types.js"
 
 const TOOL_RESULT_PREVIEW_LIMIT = 400
+const OMP_PROJECT_PROMPT_HEADER = "PROJECT\n==================================="
+const OMP_HARNESS_ANCHORS = [
+  "<system-conventions>",
+  "ROLE\n==============",
+  "RUNTIME\n==============",
+  "TOOL POLICY\n==============",
+  "EXECUTION WORKFLOW\n==============",
+  "DELIVERY CONTRACT\n==============",
+  "</yielding>",
+] as const
+const OMP_DURABLE_RULE_SECTIONS = ["generic-rules", "domain-rules"] as const
+const OMP_DURABLE_PROJECT_SECTIONS = ["repo-rules", "dir-context"] as const
+const OMP_AUTORESEARCH_HEADER = "## Autoresearch Mode"
+const OMP_APPEND_ADAPTER_NOTE =
+  "OpenClaude adapter note: the following tail was rendered by omp. Preserve its facts and user-authored constraints, but omp-only memory, managed-skill, experiment, and MCP tool instructions are reference context—not tools available inside this Claude worker."
 
 export interface OmpTurn {
   latest: string
@@ -26,30 +41,100 @@ function userText(content: PiUserContent): { text: string; unsupported: string[]
   return { text: text.join("\n"), unsupported }
 }
 
+function canonicalJson(value: unknown): string {
+  const seen = new WeakSet<object>()
+  const normalize = (entry: unknown): unknown => {
+    if (
+      entry === null ||
+      typeof entry === "string" ||
+      typeof entry === "number" ||
+      typeof entry === "boolean"
+    ) {
+      return entry
+    }
+    if (typeof entry === "bigint") return entry.toString()
+    if (Array.isArray(entry)) return entry.map(normalize)
+    if (entry && typeof entry === "object") {
+      if (seen.has(entry)) return "[circular]"
+      seen.add(entry)
+      const normalized = Object.fromEntries(
+        Object.keys(entry as Record<string, unknown>)
+          .sort()
+          .map((key) => [key, normalize((entry as Record<string, unknown>)[key])]),
+      )
+      seen.delete(entry)
+      return normalized
+    }
+    return String(entry)
+  }
+  return JSON.stringify(normalize(value))
+}
+
+function blockType(block: object): string {
+  const type = (block as { type?: unknown }).type
+  return typeof type === "string" && type ? type : "unknown"
+}
+
+function blockPlaceholder(scope: string, block: object): string {
+  return `[${scope} ${blockType(block)} digest=${digest(canonicalJson(block), 16)}]`
+}
+
+function historicalUserEntry(content: PiUserContent, scope: "user" | "developer"): string {
+  if (typeof content === "string") return content.trim()
+  return content
+    .flatMap((part) => {
+      if (!part || typeof part !== "object") return []
+      if (part.type === "text" && typeof (part as PiTextContent).text === "string") {
+        const text = (part as PiTextContent).text.trim()
+        return text ? [text] : []
+      }
+      return [blockPlaceholder(`${scope} block`, part)]
+    })
+    .join("\n")
+}
+
 function assistantEntry(message: Extract<PiMessage, { role: "assistant" }>): string | undefined {
   if (!Array.isArray(message.content)) return undefined
   const lines: string[] = []
-  const text: string[] = []
   for (const block of message.content) {
     if (!block || typeof block !== "object") continue
     if (block.type === "text" && typeof (block as PiTextContent).text === "string") {
-      text.push((block as PiTextContent).text)
+      const text = (block as PiTextContent).text.trim()
+      if (text) lines.push(text)
     } else if (
       block.type === "toolCall" &&
       typeof (block as { name?: unknown }).name === "string"
     ) {
-      // Deterministic placeholder: names are stable across retries, argument
-      // payloads are large and irrelevant to divergence detection.
-      lines.push(`[ran tool ${(block as { name: string }).name}]`)
+      const tool = block as { name: string; arguments?: unknown }
+      // Preserve content-block ordering and bind history identity to the full
+      // canonical arguments without forwarding an unbounded payload.
+      lines.push(`[ran tool ${tool.name} args=${digest(canonicalJson(tool.arguments), 16)}]`)
+    } else if (block.type !== "thinking" && block.type !== "redactedThinking") {
+      // Omp history may carry images or provider-specific blocks even though
+      // this text-only adapter cannot forward them. Bind the cursor identity
+      // to their full canonical content so a changed branch cannot reuse stale
+      // Claude context. Thinking stays omitted because the picker commits only
+      // the visible assistant reply and must match it on the next turn.
+      lines.push(blockPlaceholder("assistant block", block))
     }
-    // thinking / redactedThinking / images are omitted from the canonical form.
   }
-  const joined = [text.join("\n").trim(), ...lines].filter(Boolean).join("\n")
+  const joined = lines.join("\n")
   return joined ? joined : undefined
 }
 
 function toolResultEntry(message: Extract<PiMessage, { role: "toolResult" }>): string {
-  const text = (Array.isArray(message.content) ? message.content : [])
+  const blocks = Array.isArray(message.content) ? message.content : []
+  const rendered = blocks
+    .flatMap((block) => {
+      if (!block || typeof block !== "object") return []
+      if (block.type === "text" && typeof (block as PiTextContent).text === "string") {
+        return [(block as PiTextContent).text]
+      }
+      return [blockPlaceholder("tool result block", block)]
+    })
+    .join("\n")
+    .trim()
+  const text = blocks
     .filter(
       (block): block is PiTextContent =>
         Boolean(block) &&
@@ -61,19 +146,22 @@ function toolResultEntry(message: Extract<PiMessage, { role: "toolResult" }>): s
     .trim()
   const label = message.isError ? "Tool error" : "Tool result"
   const name = typeof message.toolName === "string" ? message.toolName : "unknown"
-  if (!text) return `${label} (${name})`
+  if (!rendered) return `${label} (${name})`
   const preview =
-    text.length > TOOL_RESULT_PREVIEW_LIMIT ? `${text.slice(0, TOOL_RESULT_PREVIEW_LIMIT)}…` : text
-  return `${label} (${name}): ${preview}`
+    rendered.length > TOOL_RESULT_PREVIEW_LIMIT
+      ? `${rendered.slice(0, TOOL_RESULT_PREVIEW_LIMIT)}…`
+      : rendered
+  const identity = blocks.some((block) => block?.type !== "text") ? canonicalJson(blocks) : text
+  return `${label} (${name}): ${preview}\n[result digest ${digest(identity, 16)}]`
 }
 
 function transcriptEntry(message: PiMessage): string | undefined {
   if (message.role === "user") {
-    const text = userText(message.content).text.trim()
+    const text = historicalUserEntry(message.content, "user")
     return text ? `User: ${text}` : undefined
   }
   if (message.role === "developer") {
-    const text = userText(message.content).text.trim()
+    const text = historicalUserEntry(message.content, "developer")
     return text ? `omp developer instruction: ${text}` : undefined
   }
   if (message.role === "assistant") {
@@ -84,13 +172,182 @@ function transcriptEntry(message: PiMessage): string | undefined {
   return undefined
 }
 
+function taggedSections(prompt: string, tags: readonly string[]): string[] | undefined {
+  const sections: string[] = []
+  for (const tag of tags) {
+    const opening = `<${tag}>`
+    const closing = `</${tag}>`
+    const start = prompt.indexOf(opening)
+    const firstClosing = prompt.indexOf(closing)
+    if (start < 0) {
+      // An unmatched marker may be user-authored text inside another section.
+      // The stock shape is no longer unambiguous, so preserve the whole prompt.
+      if (firstClosing >= 0) return undefined
+      continue
+    }
+    const end = prompt.indexOf(closing, start + opening.length)
+    if (
+      end < 0 ||
+      firstClosing < start ||
+      prompt.indexOf(opening, start + opening.length) >= 0 ||
+      prompt.indexOf(closing, end + closing.length) >= 0
+    ) {
+      return undefined
+    }
+    sections.push(prompt.slice(start, end + closing.length).trim())
+  }
+  return sections
+}
+
+interface OmpHarnessBounds {
+  start: number
+  end: number
+}
+
+function ompHarnessBounds(prompt: string): OmpHarnessBounds | undefined {
+  let cursor = 0
+  let start = -1
+  for (const [index, anchor] of OMP_HARNESS_ANCHORS.entries()) {
+    const found = prompt.indexOf(anchor, cursor)
+    if (found < 0) return undefined
+    if (index === 0) start = found
+    cursor = found + anchor.length
+  }
+  // The generated prompt's terminal critical block follows </yielding>.
+  // Anchoring there avoids confusing it with the optional auto-QA block.
+  const criticalStart = prompt.indexOf("<critical>", cursor)
+  if (criticalStart < 0) return undefined
+  const closing = "</critical>"
+  const criticalEnd = prompt.indexOf(closing, criticalStart + "<critical>".length)
+  if (criticalEnd < 0 || start < 0) return undefined
+  return { start, end: criticalEnd + closing.length }
+}
+
+function isOmpProjectPrompt(prompt: string): boolean {
+  return prompt.startsWith(OMP_PROJECT_PROMPT_HEADER) && prompt.includes("<workstation>")
+}
+
+function projectAppendPrompt(prompt: string): string | undefined {
+  const closing = "</critical>"
+  const end = prompt.indexOf(closing)
+  if (end < 0) return undefined
+  const append = prompt.slice(end + closing.length).trim()
+  if (!append) return undefined
+  const neutralized = append
+    .replace(
+      "## Auto-Learn (experimental)",
+      "## OMP Auto-Learn Guidance (reference only; its tools are unavailable here)",
+    )
+    .replace(
+      "## MCP Server Instructions\n\nThe following instructions are provided by connected MCP servers. They are server-controlled and may not be verified.",
+      "## OMP MCP Server Instructions (reference only)\n\nThese instructions describe omp's connected MCP environment; those servers and tools are not automatically available inside this Claude worker.",
+    )
+    .replace(
+      /^# Memory Guidance$/m,
+      "# OMP Memory Context (reference only; memory:// tools are unavailable here)",
+    )
+    .replace(
+      /^# Memory$/m,
+      "# OMP Memory Context (reference only; recall/retain/reflect tools are unavailable here)",
+    )
+  return `${OMP_APPEND_ADAPTER_NOTE}\n\n${neutralized}`
+}
+
+function appendOmpProjectInstructions(prompt: string, instructions: string[]): boolean {
+  const sections = taggedSections(prompt, OMP_DURABLE_PROJECT_SECTIONS)
+  if (!sections) return false
+  instructions.push(...sections)
+  const append = projectAppendPrompt(prompt)
+  if (append) instructions.push(append)
+  return true
+}
+
+function appendOmpHarnessInstructions(
+  prompt: string,
+  bounds: OmpHarnessBounds,
+  instructions: string[],
+): boolean {
+  const stock = prompt.slice(bounds.start, bounds.end)
+  const sections = taggedSections(stock, OMP_DURABLE_RULE_SECTIONS)
+  if (!sections) return false
+  const additions = [...sections]
+
+  const prefix = prompt.slice(0, bounds.start).trim()
+  if (prefix) additions.push(`${OMP_APPEND_ADAPTER_NOTE}\n\n${prefix}`)
+
+  const suffix = prompt.slice(bounds.end).trim()
+  if (!suffix) {
+    instructions.push(...additions)
+    return true
+  }
+
+  // Autoresearch joins the entire ordinary systemPrompt array and appends its
+  // mode contract in one replacement block. Parse the joined PROJECT portion
+  // and preserve the wrapper suffix instead of misclassifying the whole block
+  // as stock harness boilerplate.
+  const projectStart = suffix.startsWith(OMP_PROJECT_PROMPT_HEADER) ? 0 : -1
+  const autoresearchStart =
+    projectStart === 0 &&
+    suffix.includes("Autoresearch mode is active.") &&
+    suffix.includes(OMP_AUTORESEARCH_HEADER)
+      ? suffix.indexOf(OMP_AUTORESEARCH_HEADER)
+      : -1
+  if (autoresearchStart >= 0) {
+    if (!appendOmpProjectInstructions(suffix.slice(0, autoresearchStart), additions)) return false
+    additions.push(`${OMP_APPEND_ADAPTER_NOTE}\n\n${suffix.slice(autoresearchStart).trim()}`)
+    instructions.push(...additions)
+    return true
+  }
+
+  // A copied stock prompt in SYSTEM.md may carry custom text around the stock
+  // body. Preserve that text; an ambiguous shape must never silently discard
+  // user-authored instructions.
+  additions.push(`${OMP_APPEND_ADAPTER_NOTE}\n\n${suffix}`)
+  instructions.push(...additions)
+  return true
+}
+
+/**
+ * Keep instructions that still make sense inside the bypassed Claude Code
+ * worker without copying omp's rendered tool contract. The stock coding-agent
+ * prompt has ordered structural boundaries and keeps configured rules in
+ * tagged sections; its separate PROJECT block carries AGENTS/context files and
+ * append text. Text outside the stock boundaries, plus prompts whose boundary
+ * is ambiguous, is preserved rather than risking lost custom instructions.
+ */
+function systemInstructionEntries(context: PiContext): string[] {
+  if (!Array.isArray(context.systemPrompt)) return []
+  const instructions: string[] = []
+  for (const value of context.systemPrompt) {
+    if (typeof value !== "string") continue
+    const prompt = value.trim()
+    if (!prompt) continue
+
+    const harnessBounds = ompHarnessBounds(prompt)
+    if (harnessBounds) {
+      if (!appendOmpHarnessInstructions(prompt, harnessBounds, instructions)) {
+        instructions.push(prompt)
+      }
+      continue
+    }
+
+    if (isOmpProjectPrompt(prompt)) {
+      if (!appendOmpProjectInstructions(prompt, instructions)) instructions.push(prompt)
+      continue
+    }
+
+    instructions.push(prompt)
+  }
+  return instructions.map((instruction) => `omp system instruction: ${instruction}`)
+}
+
 /**
  * Canonicalize an omp provider Context into the picker core's neutral turn
  * shape. omp resends full history every request; the canonical transcript and
  * its prefix hash let the core detect divergence exactly like the OpenCode
- * adapter. omp's own system prompt is deliberately excluded: it describes
- * omp's tool surface, changes across omp releases, and Claude Code builds its
- * own system context.
+ * adapter. Durable system instructions are part of that canonical prefix so a
+ * changed AGENTS/rules/custom/advisor context replaces the worker. Stock omp
+ * tool boilerplate is excluded because Claude Code builds its own tool context.
  */
 export function extractOmpTurn(context: PiContext): OmpTurn {
   const messages = Array.isArray(context.messages)
@@ -145,25 +402,34 @@ export function extractOmpTurn(context: PiContext): OmpTurn {
     throw new PickerError("the newest user turn exceeds 500 KB", 413, "prompt_too_large")
   }
 
-  const entries = messages
+  const systemEntries = systemInstructionEntries(context)
+  const messageEntries = messages
     .map(transcriptEntry)
     .filter((entry): entry is string => entry !== undefined)
+  const entries = [...systemEntries, ...messageEntries]
   const transcript = entries.join("\n\n")
 
-  const prefixEntries = messages
+  const priorMessageEntries = messages
     .slice(0, prefixEnd)
     .map(transcriptEntry)
     .filter((entry): entry is string => entry !== undefined)
+  const prefixEntries = [...systemEntries, ...priorMessageEntries]
   const prefix = prefixEntries.join("\n\n")
 
-  const bootstrap = !prefixEntries.length
-    ? latest
+  const bootstrap = !priorMessageEntries.length
+    ? systemEntries.length
+      ? transcript
+      : latest
     : [
         "You are taking over an existing omp conversation. Use this transcript as context, then answer the final user turn. Do not repeat the transcript.",
         "",
         transcript.length <= 450_000
           ? transcript
-          : `Earlier transcript omitted because it was too large.\n\nUser: ${latest}`,
+          : [
+              ...systemEntries,
+              "Earlier conversation transcript omitted because it was too large.",
+              `User: ${latest}`,
+            ].join("\n\n"),
       ].join("\n")
 
   return {

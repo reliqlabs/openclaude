@@ -7,6 +7,7 @@ import {
 } from "@opencode-ai/plugin"
 import { attachCommand } from "../manager.js"
 import { formatRequest, formatWorker } from "../shared/format.js"
+import { permissionIdentity } from "../shared/permission.js"
 import { ProjectWorkerAccess, unavailableWorkerMessage } from "../shared/project-workers.js"
 import { workerId } from "../shared/worker-id.js"
 import { defaultWorkerRuntime, type WorkerRuntime } from "../shared/worker-runtime.js"
@@ -144,9 +145,17 @@ async function relayPendingPermissions(
 ): Promise<void> {
   const latest = await access.require(worker)
   if (latest.generation !== expectedGeneration) throw new Error(unavailableWorkerMessage(worker))
+  const activeKeys = new Set(latest.pending_permissions.map(permissionIdentity))
+  for (const key of handled) {
+    if (!activeKeys.has(key)) handled.delete(key)
+  }
+  for (const key of decisions.keys()) {
+    if (!activeKeys.has(key)) decisions.delete(key)
+  }
   for (const permission of latest.pending_permissions) {
-    if (handled.has(permission.request_id)) continue
-    let behavior = decisions.get(permission.request_id)
+    const permissionKey = permissionIdentity(permission)
+    if (handled.has(permissionKey)) continue
+    let behavior = decisions.get(permissionKey)
     if (!behavior) {
       behavior = "allow"
       try {
@@ -165,17 +174,19 @@ async function relayPendingPermissions(
       } catch {
         behavior = "deny"
       }
-      decisions.set(permission.request_id, behavior)
+      decisions.set(permissionKey, behavior)
     }
+    if (handled.has(permissionKey)) continue
+    handled.add(permissionKey)
     try {
       await runtime.decidePermission(worker, permission.request_id, behavior, {
         signal: context.abort,
         expectedGeneration,
       })
-      handled.add(permission.request_id)
     } catch (error) {
       if (context.abort.aborted) throw error
       // Retry delivery on the next poll without prompting the user again.
+      handled.delete(permissionKey)
     }
   }
 }
@@ -283,12 +294,14 @@ export function createServer(runtime: OpenClaudeServerRuntime = defaultWorkerRun
             // manager's resume/replace path, which could disclose or stop it.
             const previous = await workerAccess.optional(id)
             const effectivePermissionMode = args.permission_mode ?? configured.permissionMode
+            const effectiveAcceptRisk =
+              args.accept_development_channel_risk ?? configured.acceptDevelopmentChannelRisk
             await askForLaunchRisks(
               context,
               id,
               [
                 effectivePermissionMode === "bypass" ? "bypass_permissions" : undefined,
-                args.accept_development_channel_risk ? "accept_development_channel" : undefined,
+                effectiveAcceptRisk ? "accept_development_channel" : undefined,
                 args.replace ? "replace_worker" : undefined,
                 args.worktree_path ? `external_path:${args.worktree_path}` : undefined,
               ].filter((risk): risk is string => Boolean(risk)),
@@ -306,8 +319,8 @@ export function createServer(runtime: OpenClaudeServerRuntime = defaultWorkerRun
               ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
               replace: args.replace ?? false,
               resume: !args.fresh,
-              acceptDevelopmentChannelRisk:
-                args.accept_development_channel_risk ?? configured.acceptDevelopmentChannelRisk,
+              acceptDevelopmentChannelRisk: effectiveAcceptRisk,
+              signal: context.abort,
               expectedPreviousGeneration: previous?.generation ?? null,
             })
             const setup = worker.online
@@ -343,7 +356,12 @@ export function createServer(runtime: OpenClaudeServerRuntime = defaultWorkerRun
               await askForLaunchRisks(
                 context,
                 id,
-                effectivePermissionMode === "bypass" ? ["bypass_permissions"] : [],
+                [
+                  effectivePermissionMode === "bypass" ? "bypass_permissions" : undefined,
+                  configured.acceptDevelopmentChannelRisk
+                    ? "accept_development_channel"
+                    : undefined,
+                ].filter((risk): risk is string => Boolean(risk)),
               )
               worker = await runtime.startWorker({
                 id,
@@ -352,6 +370,7 @@ export function createServer(runtime: OpenClaudeServerRuntime = defaultWorkerRun
                 ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),
                 ...(configured.model ? { model: configured.model } : {}),
                 acceptDevelopmentChannelRisk: configured.acceptDevelopmentChannelRisk,
+                signal: context.abort,
                 expectedPreviousGeneration: worker?.generation ?? null,
               })
             }

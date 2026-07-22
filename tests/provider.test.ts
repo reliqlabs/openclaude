@@ -687,9 +687,21 @@ describe("OpenClaude picker provider", () => {
       name: "OpenClaude (Claude Code)",
       options: { baseURL: `${broker.baseUrl}/v1`, timeout: false },
       models: {
-        sonnet: { name: "Claude Code Sonnet", tool_call: false },
-        opus: { name: "Claude Code Opus", tool_call: false },
-        fable: { name: "Claude Code Fable", tool_call: false },
+        sonnet: {
+          name: "Claude Code Sonnet",
+          tool_call: false,
+          limit: { context: 1_000_000, output: 64_000 },
+        },
+        opus: {
+          name: "Claude Code Opus",
+          tool_call: false,
+          limit: { context: 1_000_000, output: 64_000 },
+        },
+        fable: {
+          name: "Claude Code Fable",
+          tool_call: false,
+          limit: { context: 1_000_000, output: 64_000 },
+        },
       },
     })
     expect((config.options as Record<string, unknown>).chunkTimeout).toBeUndefined()

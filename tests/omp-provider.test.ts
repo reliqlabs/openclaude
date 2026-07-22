@@ -72,12 +72,19 @@ async function runTurn(
 }
 
 describe("OpenClaude omp picker provider", () => {
-  test("uses compact OpenClaude model names in omp", () => {
+  test("uses compact names and current Claude model limits in omp", () => {
     const provider = makeProvider(new FakePickerRuntime())
-    expect(provider.providerConfig().models?.map(({ id, name }) => ({ id, name }))).toEqual([
-      { id: "sonnet", name: "OC Sonnet" },
-      { id: "opus", name: "OC Opus" },
-      { id: "fable", name: "OC Fable" },
+    expect(
+      provider.providerConfig().models?.map(({ id, name, contextWindow, maxTokens }) => ({
+        id,
+        name,
+        contextWindow,
+        maxTokens,
+      })),
+    ).toEqual([
+      { id: "sonnet", name: "OC Sonnet", contextWindow: 1_000_000, maxTokens: 64_000 },
+      { id: "opus", name: "OC Opus", contextWindow: 1_000_000, maxTokens: 64_000 },
+      { id: "fable", name: "OC Fable", contextWindow: 1_000_000, maxTokens: 64_000 },
     ])
   })
 

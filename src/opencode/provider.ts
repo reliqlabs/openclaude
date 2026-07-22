@@ -7,6 +7,7 @@ import {
   defaultPickerRuntime,
   digest,
   mappedError,
+  PICKER_MODEL_LIMITS,
   PICKER_MODELS,
   type PickerCoreOptions,
   PickerError,
@@ -467,10 +468,7 @@ export function pickerProviderConfig(
           reasoning: false,
           attachment: false,
           temperature: false,
-          // Claude Code model aliases may resolve to different concrete models
-          // and entitlements. Advertise the conservative generally available
-          // window; Claude itself remains authoritative for the live session.
-          limit: { context: 200_000, output: 64_000 },
+          limit: PICKER_MODEL_LIMITS[id],
         },
       ]),
     ),

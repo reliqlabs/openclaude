@@ -7,6 +7,7 @@ import {
   digest,
   finalHostToolCall,
   mappedError,
+  PICKER_MODEL_LIMITS,
   PickerError,
   type PickerModel,
   type PickerRuntime,
@@ -783,11 +784,8 @@ export function createOmpPickerProvider(options: OmpPickerOptions): OmpPickerPro
             },
             input: ["text"],
             cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-            // Claude Code model aliases may resolve to different concrete
-            // models and entitlements. Advertise the conservative generally
-            // available window; Claude itself remains authoritative.
-            contextWindow: 200_000,
-            maxTokens: 64_000,
+            contextWindow: PICKER_MODEL_LIMITS[id].context,
+            maxTokens: PICKER_MODEL_LIMITS[id].output,
           }),
         ),
       }

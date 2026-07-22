@@ -18,6 +18,7 @@ A changelog entry describes a source milestone; it does not by itself assert tha
 
 ### Fixed
 
+- OpenCode and omp picker catalogs advertise the current Claude family aliases' 1M-token context windows instead of prematurely compacting at the former conservative 200K metadata limit.
 - Provider-owned unattended workers explicitly accept Claude Code's workspace-trust dialog as well as the development-Channel warning, so a new checkout can come online without a terminal. Named-worker Channel consent remains a separate choice and never implicitly trusts the workspace.
 - omp and OpenCode now gate effective configured development-Channel consent, not only a per-call override, before auto-starting a named worker.
 - Rendered omp AGENTS/generic-rule/custom-system/WATCHDOG instructions and specialized-mode context are forwarded while stock host tool-loop boilerplate is replaced with the exact OpenClaude contract; unresolved `rule://` and `skill://` descriptions remain explicitly reference-only.

@@ -30,6 +30,18 @@ export const PICKER_MODELS = {
 
 export type PickerModel = keyof typeof PICKER_MODELS
 
+/**
+ * Host-side budgets for Claude Code's current family aliases. Their live
+ * sessions report 1M context; output stays conservative because replies cross
+ * bounded Channel records. Claude Code remains authoritative when an account,
+ * gateway, or environment setting imposes a lower live-session limit.
+ */
+export const PICKER_MODEL_LIMITS = {
+  sonnet: { context: 1_000_000, output: 64_000 },
+  opus: { context: 1_000_000, output: 64_000 },
+  fable: { context: 1_000_000, output: 64_000 },
+} as const satisfies Record<PickerModel, { context: number; output: number }>
+
 export interface PickerRuntime {
   workerSnapshot(id: string, home?: string): Promise<WorkerSnapshot | undefined>
   startWorker(options: StartWorkerOptions): Promise<WorkerSnapshot>

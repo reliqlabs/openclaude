@@ -28,6 +28,7 @@ A changelog entry describes a source milestone; it does not by itself assert tha
 
 ### Security
 
+- Updated the locked `fast-uri` transitive dependency to 3.1.4, addressing the high-severity literal-backslash authority confusion advisory in the MCP SDK's Ajv dependency chain.
 - omp permission handling fails closed: relayed native Claude permissions and risky worker launches are denied in non-interactive omp modes, and allowing a permission always requires an interactive confirmation.
 - Picker/advisor workers validate their complete persisted launch policy before reuse. Ordinary omp lanes require an explicitly empty Claude-native tool list and expose only the reply and host-call capture channels; the advisor keeps its separate exact read-only tool list. Strict MCP configuration, empty user/project/local setting sources, and disabled auto memory apply throughout; managed Claude policy remains an administrator-controlled host boundary.
 - Channel host-tool calls are request-correlated and accepted only when the tool name and choice match the exact catalog supplied for that turn; missing required calls and oversized arguments fail closed.

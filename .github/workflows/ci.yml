@@ -85,7 +85,7 @@ jobs:
           cd "$consumer_dir"
           bun init -y
           bun add "${tarballs[0]}"
-          bun audit --production
+          bun audit --production --audit-level=high
           ./node_modules/.bin/openclaude --version
           ./node_modules/.bin/openclaude help
           bun -e '

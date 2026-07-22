@@ -7,7 +7,6 @@ import {
   digest,
   finalHostToolCall,
   mappedError,
-  PICKER_MODELS,
   PickerError,
   type PickerModel,
   type PickerRuntime,
@@ -41,6 +40,11 @@ import { extractOmpTurn } from "./transcript.js"
 export const OMP_PICKER_PROVIDER_ID = "openclaude"
 export const OMP_PICKER_API = "openclaude-channel"
 const PROGRESS_POLL_MS = 1_000
+const OMP_MODEL_NAMES = {
+  sonnet: "OC Sonnet",
+  opus: "OC Opus",
+  fable: "OC Fable",
+} as const satisfies Record<PickerModel, string>
 
 interface OmpLaunchPolicy {
   key: string
@@ -767,7 +771,7 @@ export function createOmpPickerProvider(options: OmpPickerOptions): OmpPickerPro
         models: models.map(
           (id): PiProviderModelConfig => ({
             id,
-            name: PICKER_MODELS[id],
+            name: OMP_MODEL_NAMES[id],
             // Claude Code manages thinking itself; exposing the effort levels
             // lets omp's selector drive Claude Code's /effort per turn.
             reasoning: true,

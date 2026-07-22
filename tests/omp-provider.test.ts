@@ -72,6 +72,15 @@ async function runTurn(
 }
 
 describe("OpenClaude omp picker provider", () => {
+  test("uses compact OpenClaude model names in omp", () => {
+    const provider = makeProvider(new FakePickerRuntime())
+    expect(provider.providerConfig().models?.map(({ id, name }) => ({ id, name }))).toEqual([
+      { id: "sonnet", name: "OC Sonnet" },
+      { id: "opus", name: "OC Opus" },
+      { id: "fable", name: "OC Fable" },
+    ])
+  })
+
   test("streams a full turn from a capture-only worker with usage", async () => {
     const runtime = new FakePickerRuntime()
     const provider = makeProvider(runtime)

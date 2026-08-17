@@ -93,7 +93,7 @@
   "devDependencies": {
     "@biomejs/biome": "2.5.4",
     "@opentui/keymap": "0.4.3",
-    "@opentui/solid": "0.4.3",
+    "@opentui/solid": "0.5.3",
     "@types/bun": "latest",
     "typescript": "^5.9.3"
   },

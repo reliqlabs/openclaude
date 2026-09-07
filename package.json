@@ -88,7 +88,7 @@
     "@opencode-ai/plugin": "^1.18.2",
     "@opentui/core": "0.4.3",
     "solid-js": "1.9.12",
-    "zod": "^4.4.3"
+    "zod": "^4.5.4"
   },
   "devDependencies": {
     "@biomejs/biome": "2.5.4",
